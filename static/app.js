@@ -544,7 +544,10 @@ async function init() {
   const cfg = await fetchJson("/api/config");
   if (cfg && !cfg.error) {
     window.__cfg = cfg;
-    $("model-info").textContent = `模型 ${cfg.model} · 后端 ${cfg.api_base}`;
+    const v = cfg.vllm || {};
+    const modelTxt = v.model || cfg.model || "-";
+    const apiTxt = v.api_base || cfg.api_base || "-";
+    $("model-info").textContent = `模型 ${modelTxt} · 后端 ${apiTxt}`;
   }
   bindActions(cfg || {});
   poll();

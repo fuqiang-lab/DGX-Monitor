@@ -102,6 +102,7 @@ header h1 { font-size: 20px; }
 .btn {
   background: #232d45; color: var(--text); border: 1px solid var(--card-border);
   border-radius: 6px; padding: 6px 14px; cursor: pointer; font-size: 13px;
+  text-decoration: none;   /* a 用作按钮时不显示下划线 */
 }
 .btn:hover { filter: brightness(1.2); }
 .btn:disabled { opacity: .45; cursor: not-allowed; }

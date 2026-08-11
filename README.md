@@ -1,96 +1,117 @@
 # DGX Spark 双机监控仪表盘 (dgx-monitor)
 
-用于监控 2× DGX Spark（FQ-Spark-Cluster）上的系统资源与 DeepSeek vLLM 服务，
-并支持远程控制（设备重启/关机、vLLM 启停）。运行于 Windows 管理机，
-通过 SSH（复用 NVIDIA Sync 已配置的免密别名）采集与控制。
+用于监控 2× DGX Spark（FQ-Spark-Cluster）上的系统资源与 DeepSeek vLLM 服务，并支持远程控制（设备重启/关机、vLLM 启停）。运行于 Windows 管理机，通过SSH（paramiko 密码/密钥，兼容 NVIDIA Sync 免密回退）采集与控制。
 
 ## 功能
 
 | 类别 | 内容 |
 |---|---|
-| 设备监控 | CPU 使用率/负载、内存、GPU（温度/利用率/功耗/显存占用，UMA 走 compute-apps）、磁盘、网络速率（fabric 200GbE + WiFi）、systemd/docker 服务、Top 进程 |
-| vLLM 监控 | `/health` 健康状态、版本、运行/等待请求数、prompt/generation tokens 与速率、TTFT/E2E 平均延迟、容器状态、实时日志 |
-| 设备控制 | 重启、关机（按 worker→head 顺序，自动先停 vLLM；需设备端电源免密 sudo） |
-| vLLM 控制 | 启动、重启、停止（head 机 `systemctl dspark-vllm.service`，冷启动约 8-10 分钟，后台任务显示进度） |
+| 设备监控 | CPU/内存、GPU（温度/利用率/功耗/显存）、磁盘、网络速率（fabric 200GbE + WiFi）、硬件温度卡（CPU/GPU/SSD/网卡/WiFi，超阈值标红）、全量进程并排页（支持按 CPU/MEM 排序） |
+| vLLM 监控 | `/health` 状态、版本、运行/等待请求数、prompt/generation tokens 与速率、TTFT/E2E 延迟、容器状态、实时日志 |
+| 设备控制 | 一键关机/一键重启（先停 vLLM → 02 → 01）、各设备单独重启/关机（需设备端电源免密 sudo） |
+| vLLM 控制 | 启动/重启/停止（head 机 `systemctl dspark-vllm.service`，冷启动约 8-10 分钟，后台任务显示进度） |
+| 配置 | 内置配置页 `/settings`：运行时编辑主机地址/SSH 用户名密码/vLLM 等，保存后**热应用**（免重启） |
+
+![image-20260811205037631](C:\Users\fuqia\AppData\Roaming\Typora\typora-user-images\image-20260811205037631.png)
 
 ## 快速开始
 
 ```bash
 pip install -r requirements.txt
-# 首次使用：从模板复制生成本地配置（填好设备/SSH/vLLM 后运行）
-cp config.example.json config.json   # 或直接见下方「配置说明」
+# 从脱敏模板生成本地配置（config.json 含 SSH 密码/IP/API key，已被 .gitignore 排除不入库）
+cp config.example.json config.json    # 然后编辑填写你的设备/SSH/vLLM
+
+# 方式一：一键启动脚本（Windows .cmd 可直接双击 / cmd；.sh 在 Git Bash 用）
+./dgx-monitor.cmd        # Windows cmd/双击（带 pause，出错不闪退）
+./dgx-monitor.sh         # Git Bash（交互菜单）
+./dgx-monitor.sh start-bg     # 后台启动
+./dgx-monitor.sh start-fg     # 前台启动（Ctrl+C 停止）
+./dgx-monitor.sh restart      # 重启（后台）
+./dgx-monitor.sh stop         # 停止
+./dgx-monitor.sh status       # 状态
+
+# 方式二：直接运行
 python app.py                  # 默认仅本机 http://127.0.0.1:5000
 python app.py --host 0.0.0.0   # 允许局域网访问（可选）
 ```
 
 打开 `http://127.0.0.1:5000` 即可看到仪表盘。数据每 5 秒自动刷新。
 
-> `config.json` 含 SSH 密码/主机 IP/API key 等敏感信息，**已加入 .gitignore 不入库**；仓库只保留脱敏模板 `config.example.json`，克隆后复制并填写即可。
-
-## 访问范围（可选）
-
-- **仅本机**（默认）：`config.json` → `listen.host = "127.0.0.1"`
-- **局域网访问**：改为 `"0.0.0.0"`（或用 `--host 0.0.0.0` 启动），
-  局域网内其它设备通过 `http://<本机IP>:5000` 访问。
+> 一键启动脚本支持**交互菜单**：检测运行状态，未运行显示【前台/后台启动】，
+> 运行中显示【重启/停止/状态】，并含 PID 管理与端口残留清理。
 
 ## 配置说明 (config.json)
 
+配置页 `/settings` 可直接编辑并热应用；也可手动编辑 `config.json`：
+
 | 键 | 说明 |
 |---|---|
-| `listen.host/port` | 监听地址与端口（访问范围） |
+| `listen.host/port` | 监听地址与端口（`127.0.0.1` 仅本机；`0.0.0.0` 局域网访问） |
 | `ssh` | SSH 连接超时、批量模式、命令超时 |
-| `collect_interval` | 采集间隔（秒） |
-| `devices` | 设备清单：`id`/`alias`(SSH 别名)/`name`/`role`(head/worker)/`mgmt_ip` |
+| `collect_interval` / `history_points` | 采集间隔（秒）/ 历史点数 |
+| `devices[i]` | 每台设备：`id`/`name`/`role`(head/worker)/`host`(IP)/`port`/`user`/`password`（留空=密钥免密）/`alias`(免密回退别名) |
 | `vllm.api_base` | vLLM API 地址（head 机局域网 IP） |
-| `vllm.api_key` | API Key（/v1/* 鉴权用，健康检查免鉴权） |
+| `vllm.api_key` | API Key（/v1/* 鉴权，健康检查免鉴权） |
 | `vllm.service` | systemd 服务名（必须带 `.service` 后缀，sudoers 精确匹配） |
+
+**SSH 认证**（paramiko，支持通用 IP+用户名+密码）：
+- 配置了 `host` + `password` → 走 paramiko 密码认证
+- 配置 `key_file` → 走 paramiko 密钥
+- 均未配置但给了 `alias` → 回退系统 ssh 的 NVIDIA Sync 免密别名（兼容旧部署）
+
+> `config.json` 含敏感信息，已 `.gitignore` 排除**不入库**；仓库仅保留脱敏模板
+> `config.example.json`，克隆后 `cp config.example.json config.json` 填写。
 
 ## 权限要求
 
-1. **SSH 免密**：`~/.ssh/config` 含 `DGX-Spark01/02` 别名（NVIDIA Sync 已配置）。
-2. **vLLM 控制**：head 机已配置 `/etc/sudoers.d/fuqiang-vllm`
+1. **SSH 连接**：配 `host`+`password` 即可（paramiko）；或用 SSH 密钥/系统别名。
+2. **vLLM 控制**：head 机配置 `/etc/sudoers.d/fuqiang-vllm`
    （`systemctl start/stop/status/restart dspark-vllm.service` 免密）。
-3. **设备电源控制**：两机需配置 `/etc/sudoers.d/dgx-power`
+3. **设备电源控制**：两机配置 `/etc/sudoers.d/dgx-power`
    （`systemctl reboot/poweroff` 免密）。未配置时面板按钮禁用并提示。
 
    ```bash
-   # 在两台设备上各执行一次（需 sudo 密码）：
+   # 两机各执行一次（需 sudo 密码）：
    ssh DGX-Spark01 'bash -s' < scripts/setup-dgx-power.sh
    ssh DGX-Spark02 'bash -s' < scripts/setup-dgx-power.sh
    ```
 
-   > 当前两台设备均已配置，电源按钮可用。
-
 ## 控制操作说明
 
 - 所有控制操作（重启/关机/停 vLLM）都会**真实执行**，前端有二次确认。
-- 页面最下方「🎛 设备控制」卡集中了全部控制按钮：
-  - **一键关机** / **一键重启**：先停止 vLLM → 再按 `fq-spark-02` → `fq-spark-01` 顺序执行
+- 页面最下方「🎛 设备控制」卡（默认折叠，点击展开）集中控制：
+  - **一键关机** / **一键重启**：先停止 vLLM → 再按 `fq-spark-02` → `fq-spark-01` 顺序
   - **🧠 vLLM 服务控制**：启动 / 重启 / 停止（head 机 systemd）
   - **各设备单独**重启 / 关机（带在线徽标与未授权禁用提示）
-- 设备重启/关机：自动先停止 vLLM 服务，再按 worker→head 顺序触发；
-  重启后 head 机 systemd 自启会自动恢复 vLLM（约 8-10 分钟）。
-- 操作在后台线程执行，进度显示在「最近任务」；vLLM 状态卡片上可点「📜 日志」查看实时输出。
+- 设备重启/关机：自动先停 vLLM 再按 worker→head 顺序；重启后 systemd 自启恢复 vLLM。
+- 操作在后台线程执行，进度显示「最近任务」；vLLM 卡「📜 日志」查看实时输出。
+- 设备卡片「🔍 进程」按钮：新窗口并排查看双机全部进程，点 CPU%/MEM% 表头排序。
 
 ## 测试
 
 ```bash
-python -m pytest tests/    # 解析逻辑 + API 路由单测
+python -m pytest tests/    # 解析逻辑 + API 路由 + 配置校验 单测
 ```
 
 ## 项目结构
 
 ```
 dgx-monitor/
-├── app.py                 # Flask 入口（采集循环 + API + 静态页面）
-├── config.json            # 运行配置
+├── app.py                    # Flask 入口（采集循环 + API + 静态页面）
+├── config.example.json       # 脱敏配置模板（config.json 不入库）
+├── dgx-monitor.sh            # 一键启动脚本（Git Bash，交互菜单）
+├── dgx-monitor.cmd           # Windows 启动器（cmd 双击，带 pause 防闪退）
 ├── dgx_monitor/
-│   ├── ssh.py             # SSH 执行封装（系统 ssh 命令，复用别名/免密）
-│   ├── collector.py       # 设备指标采集与解析
-│   ├── vllm.py            # vLLM /health /metrics 监控（局域网直连 + SSH 兜底）
-│   ├── control.py         # 电源/vLLM 控制（后台任务）
-│   └── store.py           # 历史指标环形缓冲
-├── static/                # 前端（原生 JS + 本地化 ECharts）
+│   ├── runtime.py            # 可热重载的运行容器（配置热应用）
+│   ├── ssh.py                # SSH 执行（paramiko 密码/密钥 + 系统 ssh 回退）
+│   ├── collector.py          # 设备指标采集与解析（含硬件温度）
+│   ├── vllm.py               # vLLM /health /metrics 监控（局域网直连 + SSH 兜底）
+│   ├── control.py            # 电源/vLLM 控制（后台任务）
+│   └── store.py              # 历史指标环形缓冲
+├── static/                   # 前端（原生 JS + 本地化 ECharts）
+│   ├── index.html            # 仪表盘主页
+│   ├── settings.html/.js     # 配置页（编辑并热应用）
+│   └── processes.html/.js    # 全量进程并排页（可排序）
 ├── scripts/setup-dgx-power.sh
-└── tests/                 # pytest 单测
+└── tests/                    # pytest 单测
 ```
