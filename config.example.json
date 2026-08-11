@@ -1,0 +1,45 @@
+{
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 5000
+  },
+  "ssh": {
+    "connect_timeout": 8,
+    "batch_mode": true,
+    "command_timeout": 90
+  },
+  "collect_interval": 5,
+  "history_points": 600,
+  "devices": [
+    {
+      "id": "node01",
+      "name": "node-01",
+      "role": "head",
+      "mgmt_ip": "192.168.1.101",
+      "alias": "",
+      "host": "192.168.1.101",
+      "port": 22,
+      "user": "root",
+      "password": ""
+    },
+    {
+      "id": "node02",
+      "name": "node-02",
+      "role": "worker",
+      "mgmt_ip": "192.168.1.102",
+      "alias": "",
+      "host": "192.168.1.102",
+      "port": 22,
+      "user": "root",
+      "password": ""
+    }
+  ],
+  "vllm": {
+    "api_base": "http://192.168.1.101:8888",
+    "api_key": "YOUR_API_KEY",
+    "model": "you-model-name",
+    "service": "dspark-vllm.service",
+    "head_device": "node01",
+    "container_name": "dspark-vllm-gx10-vllm-dspark-1"
+  }
+}

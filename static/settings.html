@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>设置 - DGX Spark 监控</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+body { max-width: 900px; margin: 0 auto; }
+.st-top { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; }
+.st-top h1 { font-size:18px; }
+form .card { margin-bottom:14px; }
+.form-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+@media (max-width:700px){ .form-grid{ grid-template-columns:1fr; } }
+.fmt { display:flex; flex-direction:column; gap:4px; }
+.fmt label { font-size:12px; color:var(--muted); }
+.fmt input, .fmt select {
+  background:#0f1624; border:1px solid var(--card-border); color:var(--text);
+  border-radius:6px; padding:7px 9px; font-size:13px; width:100%;
+}
+.fmt input:focus { outline:none; border-color:var(--accent); }
+.fmt .hint { font-size:11px; color:var(--muted); }
+.device-block {
+  background:#131b2b; border:1px solid var(--card-border);
+  border-radius:8px; padding:12px; margin-bottom:12px;
+}
+.device-block h3 { font-size:13.5px; margin-bottom:10px; }
+.device-block .form-grid { grid-template-columns:1fr 1fr 1fr; }
+.group-title { font-size:14px; font-weght:600; margin:4px 0 10px; }
+.btn-save { font-size:15px; padding:10px 26px; }
+.st-msg { padding:8px 12px; border-radius:6px; margin-bottom:12px; display:none; }
+.st-msg.ok { display:block; background:rgba(62,207,122,.15); color:var(--ok); }
+.st-msg.err { display:block; background:rgba(229,83,75,.15); color:var(--danger); }
+.fmt.readonly input { opacity:.6; }
+</style>
+</head>
+<body>
+<div class="st-top">
+  <h1>⚙ 监控设置</h1>
+  <a href="/" class="btn">← 返回仪表盘</a>
+</div>
+<div id="st-msg" class="st-msg"></div>
+
+<form id="cfg-form">
+  <!-- 设备列表（含 SSH 连接参数） -->
+  <div class="card">
+    <div class="group-title">🖥 监控主机 / SSH</div>
+    <div id="device-list"></div>
+    <div class="actions"><button type="button" id="btn-add-device" class="btn ok">+ 添加主机</button></div>
+  </div>
+
+  <!-- vLLM 服务 -->
+  <div class="card">
+    <div class="group-title">🧠 vLLM 服务</div>
+    <div class="form-grid">
+      <div class="fmt"><label>API 地址 (api_base)</label><input id="vllm_api_base" placeholder="http://192.168.0.86:8888"></div>
+      <div class="fmt"><label>API Key</label><input id="vllm_api_key" placeholder="fq-dgx"></div>
+      <div class="fmt"><label>模型名</label><input id="vllm_model" placeholder="deepseek-v4-flash-0731"></div>
+      <div class="fmt"><label>systemd 服务名</label><input id="vllm_service" placeholder="dspark-vllm.service"></div>
+      <div class="fmt"><label>head 设备 id</label><input id="vllm_head" placeholder="spark01"></div>
+      <div class="fmt"><label>容器名</label><input id="vllm_container" placeholder="dspark-vllm-gx10-vllm-dspark-1"></div>
+    </div>
+  </div>
+
+  <!-- 采集 -->
+  <div class="card">
+    <div class="group-title">⏱ 采集</div>
+    <div class="form-grid">
+      <div class="fmt"><label>采集间隔（秒）</label><input id="collect_interval" type="number" min="2"></div>
+      <div class="fmt"><label>历史点数</label><input id="history_points" type="number" min="50"></div>
+      <div class="fmt"><label>SSH 连接超时（秒）</label><input id="ssh_connect_timeout" type="number" min="1"></div>
+      <div class="fmt"><label>SSH 命令超时（秒）</label><input id="ssh_command_timeout" type="number" min="5"></div>
+    </div>
+    <div class="actions"><button type="submit" class="btn ok btn-save">💾 保存并热应用</button>
+      <button type="button" id="btn-reload" class="btn">↻ 放弃修改重新加载</button></div>
+  </div>
+</form>
+
+<script src="/settings.js"></script>
+</body>
+</html>

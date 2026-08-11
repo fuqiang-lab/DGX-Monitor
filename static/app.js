@@ -1,0 +1,553 @@
+/* DGX Spark 监控仪表盘 — 前端逻辑 */
+"use strict";
+
+const POLL = Math.max(3, (window.__collectInterval || 5));
+let deviceOrder = [];
+let prevTokens = null;       // 上一轮 token 总量，用于计算速率
+let lastVllm = null;
+let charts = {};
+let confirmCb = null;
+
+/* ---------- 工具 ---------- */
+const $ = (id) => document.getElementById(id);
+
+function fmtBytes(n) {
+  if (n == null || isNaN(n)) return "-";
+  if (n >= 1e12) return (n / 1e12).toFixed(2) + " TB";
+  if (n >= 1e9)  return (n / 1e9).toFixed(1) + " GB";
+  if (n >= 1e6)  return (n / 1e6).toFixed(1) + " MB";
+  if (n >= 1e3)  return (n / 1e3).toFixed(1) + " KB";
+  return n + " B";
+}
+function fmtRate(bps) { return fmtBytes(bps) + "/s"; }
+function fmtCount(n) {
+  if (n == null || isNaN(n)) return "-";
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+  return String(Math.round(n));
+}
+function barClass(pct) {
+  if (pct == null) return "";
+  return pct >= 85 ? "danger" : pct >= 60 ? "warn" : "";
+}
+function badgeEl(text, cls) {
+  const s = document.createElement("span");
+  s.className = "badge " + cls;
+  s.textContent = text;
+  return s;
+}
+function showModal(title, body) {
+  $("modal-title").textContent = title;
+  $("modal-body").textContent = body;
+  $("modal").classList.remove("hidden");
+}
+function askConfirm(title, text, cb) {
+  $("confirm-title").textContent = title;
+  $("confirm-text").textContent = text;
+  $("confirm").classList.remove("hidden");
+  confirmCb = cb;
+}
+
+/* ---------- 设备卡片 ---------- */
+function deviceCard(d) {
+  const card = document.createElement("div");
+  card.className = "card device" + (d.online ? "" : " offline");
+
+  const h2 = document.createElement("h2");
+  h2.textContent = "🖥 " + (d.name || d.id);
+  const role = document.createElement("span");
+  role.className = "role" + (d.role === "worker" ? " worker" : "");
+  role.textContent = d.role === "head" ? "head(API)" : "worker";
+  h2.appendChild(role);
+  h2.appendChild(badgeEl(d.online ? "在线" : "离线",
+    d.online ? "ok" : "off"));
+  card.appendChild(h2);
+
+  const data = d.data || {};
+  if (!d.online) {
+    const err = document.createElement("div");
+    err.className = "error";
+    err.textContent = "⚠ 无法连接: " + (d.error || "SSH 不可达");
+    card.appendChild(err);
+  } else {
+    const grid = document.createElement("div");
+    grid.className = "metrics";
+
+    // CPU
+    const cpu = data.cpu || {};
+    grid.appendChild(metricDiv(
+      "CPU (" + (data.sys?.cores || "?") + " 核)",
+      (cpu.pct != null ? cpu.pct.toFixed(1) + "%" : "-"),
+      cpu.pct, data.sys?.load || ""));
+    // 内存
+    const mem = data.mem || {};
+    const memPct = mem.total ? (mem.used / mem.total * 100) : null;
+    grid.appendChild(metricDiv(
+      "内存",
+      (mem.total ? fmtBytes(mem.total) + " / 已用 " + fmtBytes(mem.used) : "-"),
+      memPct,
+      "可用 " + fmtBytes(mem.available)));
+    // GPU
+    const gpu = data.gpu || {};
+    const gpuSub = [
+      gpu.temp != null ? gpu.temp + "°C" : null,
+      gpu.power != null ? gpu.power + "W" : null,
+      gpu.mem_used != null ? "显存 " + fmtBytes(gpu.mem_used * 1048576) : null,
+    ].filter(Boolean).join(" · ");
+    grid.appendChild(metricDiv(
+      "GPU" + (gpu.name ? " " + gpu.name.replace("NVIDIA ", "") : ""),
+      (gpu.util != null ? gpu.util.toFixed(0) + "%" : "-"),
+      gpu.util, gpuSub));
+    // 磁盘
+    const disks = (data.disk || []).map((x) => {
+      const pct = parseInt(x.pct, 10);
+      return metricDiv(
+        "磁盘 " + x.target,
+        x.pct + " · 已用 " + fmtBytes(x.used) + " / " + fmtBytes(x.size),
+        pct, "可用 " + fmtBytes(x.avail));
+    });
+    disks.forEach((el) => grid.appendChild(el));
+    // 网络
+    const nr = data.net_rate || {};
+    const ifaces = Object.keys(nr);
+    const netLines = ifaces.map((name) => {
+      const r = nr[name];
+      return metricDiv(
+        "网络 " + (name === "enp1s0f0np0" ? "fabric 200GbE" : "WiFi"),
+        "↓ " + fmtRate(r.rx_bps) + "　↑ " + fmtRate(r.tx_bps),
+        null, (data.net?.[name]?.rx != null ? "累计 ↓ " + fmtBytes(data.net[name].rx) + " ↑ " + fmtBytes(data.net[name].tx) : ""));
+    });
+    if (netLines.length === 0) {
+      netLines.push(metricDiv("网络", "无数据", null, ""));
+    }
+    netLines.forEach((el) => grid.appendChild(el));
+    // 硬件：温度卡（跨三列，去风扇，含 GPU 温度）
+    const hw = data.hardware || {};
+    const temps = hw.temps || {};
+    const cpuMax = temps.acpitz && temps.acpitz.length ? Math.max(...temps.acpitz) : null;
+    const ssdT = temps.nvme && temps.nvme.length ? Math.max(...temps.nvme) : null;
+    const netT = temps.mlx5 && temps.mlx5.length ? Math.max(...temps.mlx5) : null;
+    const wifiT = temps.mt7925_phy0 && temps.mt7925_phy0.length ? temps.mt7925_phy0[0] : null;
+    const gpuT = gpu.temp != null ? gpu.temp : null;
+    const hwCard = document.createElement("div");
+    hwCard.className = "hw-card";
+    hwCard.appendChild(hwItem("CPU", cpuMax, 90));
+    hwCard.appendChild(hwItem("GPU", gpuT, 90));
+    hwCard.appendChild(hwItem("SSD", ssdT, 75));
+    hwCard.appendChild(hwItem("网卡", netT, 90));
+    hwCard.appendChild(hwItem("WiFi", wifiT, 90));
+    grid.appendChild(hwCard);
+
+    card.appendChild(grid);
+  }
+
+  // 进程查看按钮（新窗口并排显示双机进程）
+  const procsBtn = document.createElement("button");
+  procsBtn.className = "btn procs-btn";
+  procsBtn.textContent = "🔍 进程";
+  procsBtn.title = "在新窗口并排查看 " + d.name + " 与另一台设备的运行进程";
+  procsBtn.addEventListener("click", () => {
+    window.open("/processes.html", "_blank", "noopener,width=1400,height=900");
+  });
+  card.appendChild(procsBtn);
+
+  return card;
+}
+
+function metricDiv(label, value, pct, sub) {
+  const el = document.createElement("div");
+  el.className = "dm";
+  const l = document.createElement("div");
+  l.className = "sub";
+  l.textContent = label;
+  el.appendChild(l);
+  const b = document.createElement("b");
+  b.textContent = value;
+  el.appendChild(b);
+  if (sub) {
+    const s = document.createElement("div");
+    s.className = "sub";
+    s.textContent = sub;
+    el.appendChild(s);
+  }
+  if (pct != null) {
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    const i = document.createElement("i");
+    i.style.width = Math.min(100, Math.max(0, pct)) + "%";
+    i.className = barClass(pct);
+    bar.appendChild(i);
+    el.appendChild(bar);
+  }
+  return el;
+}
+
+/* 硬件温度项：单个部件温度，超阈值预警着色；无数据显 '-' */
+function hwItem(name, tempC, warnThreshold) {
+  const el = document.createElement("div");
+  el.className = "hw-item";
+  const l = document.createElement("div");
+  l.className = "hw-name";
+  l.textContent = name;
+  el.appendChild(l);
+  const v = document.createElement("div");
+  v.className = "hw-val";
+  if (tempC != null) {
+    const t = Number(tempC);
+    v.textContent = t.toFixed(0) + "°C";
+    if (warnThreshold != null && t >= warnThreshold) {
+      v.classList.add("hot");
+      l.classList.add("hot");
+    }
+  } else {
+    v.textContent = "-";
+    v.classList.add("na");
+  }
+  el.appendChild(v);
+  return el;
+}
+
+/* ---------- vLLM 卡片 ---------- */
+function renderVllm(v, cfg) {
+  const badge = $("vllm-badge");
+  if (v.reachable) {
+    badge.className = "badge ok";
+    badge.textContent = "● 运行中";
+  } else {
+    badge.className = "badge bad";
+    badge.textContent = "○ 不可用";
+  }
+  $("vllm-model").textContent = v.model || cfg.model || "-";
+  $("vllm-version").textContent = v.version || "-";
+  const m = v.metrics || {};
+  $("vllm-running").textContent = m.running != null ? fmtCount(m.running) : "-";
+  $("vllm-waiting").textContent = m.waiting != null ? fmtCount(m.waiting) : "-";
+  $("vllm-prompt").textContent = fmtCount(m.prompt_tokens_total) + " / 累计生成 " + fmtCount(m.generation_tokens_total);
+
+  // token 速率
+  if (prevTokens != null && v.reachable &&
+      m.prompt_tokens_total != null && lastVllm && lastVllm.ts) {
+    const dt = (v.ts - lastVllm.ts) / 1000 || 0;
+    if (dt > 0) {
+      const dGen = (m.generation_tokens_total || 0) - (lastVllm.metrics?.generation_tokens_total || 0);
+      $("vllm-genrate").textContent = fmtCount(Math.max(0, dGen) / dt) + " tok/s";
+    } else {
+      $("vllm-genrate").textContent = "-";
+    }
+  } else {
+    $("vllm-genrate").textContent = "-";
+  }
+  prevTokens = m.generation_tokens_total;
+  lastVllm = v;
+  $("vllm-ttft").textContent = m.ttft_avg != null ? m.ttft_avg + " s" : "-";
+  $("vllm-e2e").textContent = m.e2e_avg != null ? m.e2e_avg + " s" : "-";
+  if (v.error && !v.reachable) $("vllm-ttft").textContent = "⚠ " + v.error;
+}
+
+/* ---------- 任务列表 ---------- */
+function renderTasks(tasks) {
+  const ul = $("task-list");
+  ul.textContent = "";
+  if (!tasks || tasks.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "暂无任务";
+    ul.appendChild(li);
+    return;
+  }
+  tasks.slice(0, 12).forEach((t) => {
+    const li = document.createElement("li");
+    const time = new Date(t.started * 1000).toLocaleTimeString();
+    li.textContent = `[${time}] ${t.label} — ${t.message}`;
+    const s = document.createElement("span");
+    s.className = "t-status t-" + t.status;
+    s.textContent = t.status === "running" ? "进行中" :
+      t.status === "done" ? "完成" : "失败";
+    li.appendChild(s);
+    ul.appendChild(li);
+  });
+}
+
+/* ---------- 图表 ---------- */
+function ensureChart(id, unit, colors) {
+  if (!charts[id]) {
+    charts[id] = echarts.init(document.getElementById(id), null, { renderer: "canvas" });
+  }
+  return charts[id];
+}
+function timeOption(seriesList, unit) {
+  return {
+    backgroundColor: "transparent",
+    tooltip: { trigger: "axis", valueFormatter: (v) => fmtAxis(v, unit) },
+    legend: { textStyle: { color: "#7c89a3" }, top: 0 },
+    grid: { left: 55, right: 14, top: 28, bottom: 24 },
+    xAxis: { type: "time", axisLabel: { color: "#7c89a3" }, splitLine: { lineStyle: { color: "#232d45" } } },
+    yAxis: {
+      type: "value",
+      axisLabel: { color: "#7c89a3", formatter: (v) => fmtTick(v, unit) },
+      splitLine: { lineStyle: { color: "#232d45" } },
+    },
+    series: seriesList,
+  };
+}
+/* y 轴刻度：简短无重复单位，避免拥挤与 "0.0 KB/s" 观感 */
+function fmtTick(v, unit) {
+  if (v == null || isNaN(v)) return "";
+  const n = Number(v);
+  if (unit === "B/s") {
+    if (n >= 1e6) return (n / 1e6).toFixed(0) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(0) + "K";
+    if (n >= 1) return String(Math.round(n));
+    return String(n !== 0 ? n.toFixed(1) : "0");
+  }
+  if (unit === "%") {
+    return (n >= 100 ? "100" : String(Math.round(n))) + "%";
+  }
+  if (unit) return String(Math.round(n)) + unit;
+  return n >= 1000 ? (n / 1000).toFixed(1) + "K" : String(Math.round(n));
+}
+/* tooltip/组合框：完整可读单位 */
+function fmtAxis(v, unit) {
+  if (v == null || isNaN(v)) return "-";
+  if (!unit || unit === "%" || unit === "") {
+    return (Number(v) >= 1000 ? Math.round(v).toLocaleString() : Number(v).toFixed(1)) + (unit || "");
+  }
+  if (unit === "B/s") {
+    const n = Number(v);
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + " GB/s";
+    if (n >= 1e6) return (n / 1e6).toFixed(1) + " MB/s";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + " KB/s";
+    return n.toFixed(0) + " B/s";
+  }
+  return Number(v).toFixed(0) + (unit || "");
+}
+function lineSeries(name, points, color, unit) {
+  return {
+    name, type: "line", showSymbol: false, smooth: true,
+    lineStyle: { width: 1.5 }, itemStyle: { color },
+    data: (points || []).map((p) => [p[0] * 1000, p[1]]),
+  };
+}
+
+/* 合并多条序列：按 6s 时间窗口聚合求和，适应双机采样时间戳不同步。
+ * 每个 6s 桶内所有样本求和，返回 [[桶中点ts, sum], ...] 升序。 */
+function mergeSum(...seriesLists) {
+  const windowSec = 6;   // 与采集间隔 5s 匹配，容纳双机不同步
+  const map = new Map();
+  seriesLists.forEach((list) => {
+    (list || []).forEach(([ts, v]) => {
+      if (v == null) return;
+      const bucket = Math.floor(ts / windowSec) * windowSec;
+      map.set(bucket, (map.get(bucket) || 0) + v);
+    });
+  });
+  return Array.from(map.entries())
+    .map(([ts, sum]) => [ts + windowSec / 2, sum])
+    .sort((x, y) => x[0] - y[0]);
+}
+
+async function refreshCharts() {
+  const ids = deviceOrder;
+  if (ids.length === 0) return;
+  const a = ids[0], b = ids[1];
+
+  const cpu = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/cpu_pct`)));
+  ensureChart("chart-cpu").setOption(timeOption([
+    lineSeries(deviceName(a), cpu[0].points, "#4f9cf9"),
+    lineSeries(deviceName(b), cpu[1].points, "#3ecf7a"),
+  ], "%"));
+
+  const gpu = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/gpu_util`)));
+  ensureChart("chart-gpu").setOption(timeOption([
+    lineSeries(deviceName(a), gpu[0].points, "#4f9cf9"),
+    lineSeries(deviceName(b), gpu[1].points, "#3ecf7a"),
+  ], "%"));
+
+  const mem = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/mem_pct`)));
+  ensureChart("chart-mem").setOption(timeOption([
+    lineSeries(deviceName(a), mem[0].points, "#4f9cf9"),
+    lineSeries(deviceName(b), mem[1].points, "#3ecf7a"),
+  ], "%"));
+
+  // fabric 网络吞吐：双机合计（RX/TX 各取 spark01+spark02 之和），单位自动 KB/MB/s
+  const [[rxA], [txA], [rxB], [txB]] = await Promise.all([
+    fetchJson(`/api/history/${a}/net_rx_enp1s0f0np0`),
+    fetchJson(`/api/history/${a}/net_tx_enp1s0f0np0`),
+    fetchJson(`/api/history/${b}/net_rx_enp1s0f0np0`),
+    fetchJson(`/api/history/${b}/net_tx_enp1s0f0np0`),
+  ]).then((rs) => rs.map((r) => [r.points]));
+  const rxTotal = mergeSum(rxA, rxB);
+  const txTotal = mergeSum(txA, txB);
+  ensureChart("chart-net").setOption(timeOption([
+    lineSeries("RX 合计(↓)", rxTotal, "#3ecf7a"),
+    lineSeries("TX 合计(↑)", txTotal, "#e5534b"),
+  ], "B/s"));
+
+  const running = await fetchJson(`/api/history/${a}/vllm_running`);
+  const waiting = await fetchJson(`/api/history/${a}/vllm_waiting`);
+  ensureChart("chart-req").setOption(timeOption([
+    lineSeries("运行中", running.points, "#4f9cf9"),
+    lineSeries("等待中", waiting.points, "#f0a33c"),
+  ], ""));
+}
+
+/* ---------- 数据获取 ---------- */
+async function fetchJson(url) {
+  try {
+    const r = await fetch(url, { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return await r.json();
+  } catch (e) {
+    return { points: [], error: String(e) };
+  }
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/overview", { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const data = await r.json();
+    $("refresh-time").textContent = "更新于 " + new Date().toLocaleTimeString();
+    renderDevices(data.devices);
+    renderVllm(data.vllm, window.__cfg || {});
+    renderTasks(data.tasks);
+    refreshCharts();
+  } catch (e) {
+    $("refresh-time").textContent = "⚠ 连接后端失败: " + e.message;
+  }
+}
+
+function deviceName(id) {
+  const d = window.__cfg?.devices?.find((x) => x.id === id);
+  return d ? d.name : id;
+}
+
+function renderDevices(devices) {
+  const wrap = $("devices");
+  const grid = document.createElement("div");
+  grid.className = "device-grid";
+  deviceOrder = Object.keys(devices);
+  deviceOrder.forEach((id) => grid.appendChild(deviceCard(devices[id])));
+  wrap.textContent = "";
+  wrap.appendChild(grid);
+  renderPowerControl(devices);   // 设备控制卡（页面最下方）
+}
+
+/* 设备控制卡：一键关机/重启 + 各设备单独关机/重启 */
+function renderPowerControl(devices) {
+  const box = $("pc-devices");
+  box.textContent = "";
+  deviceOrder.forEach((id) => {
+    const d = devices[id];
+    const row = document.createElement("div");
+    row.className = "pc-device";
+    const name = document.createElement("span");
+    name.className = "pc-device-name";
+    name.textContent = d.name + (d.role === "head" ? " (head/API)" : " (worker)");
+    name.appendChild(badgeEl(d.online ? "在线" : "离线", d.online ? "ok" : "off"));
+    row.appendChild(name);
+
+    const btns = document.createElement("div");
+    btns.className = "actions pc-btns";
+
+    const reboot = document.createElement("button");
+    reboot.className = "btn warn";
+    reboot.textContent = "重启";
+    reboot.disabled = !d.power_auth;
+    reboot.title = d.power_auth
+      ? "重启 " + d.name + "（先停止 vLLM）"
+      : "未授权：需在设备上执行 scripts/setup-dgx-power.sh";
+    reboot.addEventListener("click", () =>
+      askConfirm("重启设备", "将重启 " + d.name + "，vLLM 服务会先被停止。确认执行？",
+        () => postAction("/api/device/" + d.id + "/reboot", "重启任务已触发")));
+
+    const shutdown = document.createElement("button");
+    shutdown.className = "btn danger";
+    shutdown.textContent = "关机";
+    shutdown.disabled = !d.power_auth;
+    shutdown.title = d.power_auth
+      ? "仅关闭 " + d.name + "，vLLM 服务会先被停止。该操作需人工开机恢复。"
+      : "未授权：需在设备上执行 scripts/setup-dgx-power.sh";
+    shutdown.addEventListener("click", () =>
+      askConfirm("关机设备", "将单独关闭 " + d.name + "，vLLM 服务会先被停止。该操作需人工开机恢复。确认执行？",
+        () => postAction("/api/device/" + d.id + "/shutdown", "关机任务已触发")));
+
+    btns.appendChild(reboot);
+    btns.appendChild(shutdown);
+    row.appendChild(btns);
+    box.appendChild(row);
+  });
+}
+
+/* ---------- 控制 ---------- */
+async function postAction(url, okMsg) {
+  const r = await fetch(url, { method: "POST" });
+  const data = await r.json().catch(() => ({}));
+  if (r.ok) {
+    showModal("任务已触发", okMsg + "\n任务 ID: " + (data.task_id || "-") + "\n可在「最近任务」中查看进度。");
+  } else {
+    showModal("操作失败", data.error || "HTTP " + r.status + " — 请检查设备端权限配置。");
+  }
+  setTimeout(poll, 500);
+}
+
+function bindActions(cfg) {
+  document.querySelectorAll("[data-vllm]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const action = btn.dataset.vllm;
+      const map = {
+        start: ["启动 vLLM", "将启动双机 vLLM 服务。冷启动约 8-10 分钟（权重加载 + JIT），期间服务不可用。确认执行？"],
+        restart: ["重启 vLLM", "将重启双机 vLLM 服务，服务会中断约 8-10 分钟。确认执行？"],
+        stop: ["停止 vLLM", "将停止双机 vLLM 服务（先 worker 后 head）。确认执行？"],
+      };
+      askConfirm(map[action][0], map[action][1],
+        () => postAction("/api/vllm/" + action, "vLLM " + map[action][0] + " 已触发"));
+    });
+  });
+
+  // 一键关机/一键重启：先停 vLLM → 关/重启 02 → 01（后端 all 路径按 worker→head 顺序 + 先停 vLLM）
+  $("btn-shutdown-all").addEventListener("click", () =>
+    askConfirm("一键关机",
+      "将依次执行：① 停止 vLLM 服务 → ② 关闭 fq-spark-02 → ③ 关闭 fq-spark-01。" +
+      "关机后需人工到现场开机才能恢复。确认执行？",
+      () => postAction("/api/device/all/shutdown", "一键关机任务已触发（先停 vLLM → 关 02 → 关 01）")));
+  $("btn-reboot-all").addEventListener("click", () =>
+    askConfirm("一键重启",
+      "将依次执行：① 停止 vLLM 服务 → ② 重启 fq-spark-02 → ③ 重启 fq-spark-01。" +
+      "重启后 systemd 自启会自动恢复 vLLM（约 8-10 分钟）。确认执行？",
+      () => postAction("/api/device/all/reboot", "一键重启任务已触发（先停 vLLM → 重启 02 → 重启 01）")));
+  $("btn-logs").addEventListener("click", async () => {
+    showModal("正在获取 vLLM 日志…", "请稍候");
+    const r = await fetch("/api/vllm/logs?lines=150", { cache: "no-store" });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok) {
+      showModal("vLLM 日志（head 机容器，最后 150 行）", data.logs || "(无日志)");
+    } else {
+      showModal("获取日志失败", data.error || "HTTP " + r.status);
+    }
+  });
+  $("modal-close").addEventListener("click", () => $("modal").classList.add("hidden"));
+  $("confirm-no").addEventListener("click", () => { $("confirm").classList.add("hidden"); confirmCb = null; });
+  $("confirm-yes").addEventListener("click", () => {
+    const cb = confirmCb; confirmCb = null;
+    $("confirm").classList.add("hidden");
+    if (cb) cb();
+  });
+  $("modal").addEventListener("click", (e) => { if (e.target === $("modal")) $("modal").classList.add("hidden"); });
+  $("confirm").addEventListener("click", (e) => { if (e.target === $("confirm")) $("confirm").classList.add("hidden"); });
+  window.addEventListener("resize", () => Object.values(charts).forEach((c) => c.resize()));
+}
+
+/* ---------- 启动 ---------- */
+async function init() {
+  const cfg = await fetchJson("/api/config");
+  if (cfg && !cfg.error) {
+    window.__cfg = cfg;
+    $("model-info").textContent = `模型 ${cfg.model} · 后端 ${cfg.api_base}`;
+  }
+  bindActions(cfg || {});
+  poll();
+  setInterval(poll, POLL * 1000);
+}
+init();

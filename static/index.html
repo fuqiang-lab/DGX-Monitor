@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DGX Spark 监控仪表盘</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>⚡ DGX Spark 监控仪表盘</h1>
+  <div class="header-right">
+    <a class="btn" href="/settings" style="font-size:13px;padding:4px 12px;">⚙ 设置</a>
+    <span id="model-info" class="muted"></span>
+    <span id="refresh-time" class="muted"></span>
+  </div>
+</header>
+
+<!-- vLLM 状态卡片 -->
+<section id="vllm-card" class="card vllm">
+  <h2>🧠 vLLM 服务 <span id="vllm-badge" class="badge">检测中…</span></h2>
+  <div class="vllm-grid">
+    <div class="metric"><label>运行请求</label><span id="vllm-running">-</span></div>
+    <div class="metric"><label>等待请求</label><span id="vllm-waiting">-</span></div>
+    <div class="metric"><label>Prompt tokens</label><span id="vllm-prompt">-</span></div>
+    <div class="metric"><label>生成速率</label><span id="vllm-genrate">-</span></div>
+    <div class="metric"><label>TTFT 均值</label><span id="vllm-ttft">-</span></div>
+    <div class="metric"><label>E2E 均值</label><span id="vllm-e2e">-</span></div>
+  </div>
+  <div class="vllm-info">
+    <div class="metric wide"><label>模型</label><span id="vllm-model">-</span></div>
+    <div class="metric wide"><label>版本</label><span id="vllm-version">-</span></div>
+  </div>
+  <div class="actions">
+    <button id="btn-logs" class="btn">📜 日志</button>
+  </div>
+</section>
+
+<!-- 设备卡片（JS 渲染） -->
+<section id="devices"></section>
+
+<!-- 图表区 -->
+<section class="charts">
+  <div class="chart-card"><h3>CPU 使用率</h3><div id="chart-cpu" class="chart"></div></div>
+  <div class="chart-card"><h3>GPU 利用率</h3><div id="chart-gpu" class="chart"></div></div>
+  <div class="chart-card"><h3>内存使用率</h3><div id="chart-mem" class="chart"></div></div>
+  <div class="chart-card"><h3>fabric 网络吞吐（双机合计）</h3><div id="chart-net" class="chart"></div></div>
+  <div class="chart-card"><h3>vLLM 请求数</h3><div id="chart-req" class="chart"></div></div>
+</section>
+
+<!-- 任务列表 -->
+<section id="tasks" class="card">
+  <h2>🔄 最近任务</h2>
+  <ul id="task-list"><li class="muted">暂无任务</li></ul>
+</section>
+
+<footer class="muted">仅显示面板 · 数据每 5 秒刷新 · 控制操作需二次确认</footer>
+
+<!-- 设备控制卡（页面最下方，默认折叠，点击展开） -->
+<section id="power-control" class="card pc-collapsible">
+  <details>
+    <summary>🎛 设备控制 <span class="badge off">展开</span></summary>
+    <div class="pc-body">
+      <div class="pc-actions">
+        <button id="btn-shutdown-all" class="btn danger">⏻ 一键关机</button>
+        <button id="btn-reboot-all" class="btn warn">🔄 一键重启</button>
+      </div>
+      <div class="pc-note muted">一键操作顺序：先停止 vLLM → 再按 fq-spark-02 → fq-spark-01 依次执行。关机后需人工开机恢复。</div>
+
+      <div class="pc-group">
+        <div class="pc-group-title">🧠 vLLM 服务控制 <span class="muted">（冷启动约 8-10 分钟）</span></div>
+        <div class="pc-actions">
+          <button class="btn ok" data-vllm="start" title="启动双机 vLLM（冷启动约 8-10 分钟）">▶ 启动</button>
+          <button class="btn warn" data-vllm="restart" title="重启双机 vLLM">↻ 重启</button>
+          <button class="btn danger" data-vllm="stop" title="停止双机 vLLM">⏹ 停止</button>
+        </div>
+      </div>
+
+      <div id="pc-devices" class="pc-devices"></div>
+    </div>
+  </details>
+</section>
+
+<!-- 日志模态框 -->
+<div id="modal" class="modal hidden">
+  <div class="modal-box">
+    <div class="modal-head"><span id="modal-title"></span><button id="modal-close" class="btn">×</button></div>
+    <pre id="modal-body"></pre>
+  </div>
+</div>
+
+<!-- 确认模态框 -->
+<div id="confirm" class="modal hidden">
+  <div class="modal-box small">
+    <div class="modal-head"><span id="confirm-title"></span></div>
+    <p id="confirm-text"></p>
+    <div class="actions">
+      <button id="confirm-yes" class="btn danger">确认执行</button>
+      <button id="confirm-no" class="btn">取消</button>
+    </div>
+  </div>
+</div>
+
+<script src="/vendor/echarts.min.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

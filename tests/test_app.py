@@ -1,0 +1,127 @@
+"""app.py 模块导入与路由注册测试（不启动后台采集线程）。"""
+import pytest
+
+import app as app_mod
+
+
+@pytest.fixture
+def flask_app(tmp_path):
+    cfg = tmp_path / "config.json"
+    cfg.write_text("""
+    {
+      "listen": {"host": "127.0.0.1", "port": 5099},
+      "ssh": {"connect_timeout": 3, "batch_mode": true, "command_timeout": 10},
+      "collect_interval": 60,
+      "history_points": 100,
+      "devices": [
+        { "id": "spark01", "alias": "DGX-Spark01", "name": "fq-spark-01", "role": "head",   "mgmt_ip": "192.168.0.86" },
+        { "id": "spark02", "alias": "DGX-Spark02", "name": "fq-spark-02", "role": "worker", "mgmt_ip": "192.168.0.84" }
+      ],
+      "vllm": {
+        "api_base": "http://192.168.0.86:8888",
+        "api_key": "fq-dgx",
+        "model": "deepseek-v4-flash-0731",
+        "service": "dspark-vllm.service",
+        "head_device": "spark01",
+        "container_name": "dspark-vllm-gx10-vllm-dspark-1"
+      }
+    }
+    """, encoding="utf-8")
+    app = app_mod.create_app(str(cfg), start_loop=False)
+    app.config["TESTING"] = True
+    yield app
+    app_mod.set_runtime(None)
+
+
+def test_index_served(flask_app):
+    r = flask_app.test_client().get("/")
+    assert r.status_code == 200
+    assert "DGX Spark 监控仪表盘" in r.get_data(as_text=True)
+
+
+def test_api_config(flask_app):
+    r = flask_app.test_client().get("/api/config")
+    assert r.status_code == 200
+    data = r.get_json()
+    assert data["vllm"]["model"] == "deepseek-v4-flash-0731"
+    assert data["devices"][0]["id"] == "spark01"
+    assert data["collect_interval"] == 60
+
+
+def test_api_overview_shape(flask_app):
+    r = flask_app.test_client().get("/api/overview")
+    assert r.status_code == 200
+    data = r.get_json()
+    assert set(data["devices"].keys()) == {"spark01", "spark02"}
+    assert "vllm" in data and "tasks" in data
+
+
+def test_api_control_validation(flask_app):
+    client = flask_app.test_client()
+    assert client.post("/api/vllm/bogus").status_code == 400
+    assert client.post("/api/device/spark01/bogus").status_code == 400
+    assert client.post("/api/device/nope/reboot").status_code == 409  # 未找到设备
+
+
+def test_static_assets(flask_app):
+    client = flask_app.test_client()
+    assert client.get("/style.css").status_code == 200
+    assert client.get("/app.js").status_code == 200
+    assert client.get("/vendor/echarts.min.js").status_code == 200
+
+
+def test_api_processes_unknown_device(flask_app):
+    # 未找到设备返回 404（不触发真 SSH）
+    r = flask_app.test_client().get("/api/processes/nope")
+    assert r.status_code == 404
+    assert "error" in r.get_json()
+
+
+def test_processes_page_served(flask_app):
+    # 进程查看页静态资源可访问
+    client = flask_app.test_client()
+    assert client.get("/processes.html").status_code == 200
+    assert client.get("/processes.js").status_code == 200
+
+
+def test_config_get_returned(flask_app):
+    r = flask_app.test_client().get("/api/config")
+    assert r.status_code == 200
+    data = r.get_json()
+    assert data["devices"][0]["id"] == "spark01"
+    assert "vllm" in data and "listen" in data and "ssh" in data
+
+
+def test_config_save_valid(flask_app, tmp_path):
+    client = flask_app.test_client()
+    # 读取当前配置，合法修改后保存
+    cur = client.get("/api/config").get_json()
+    cur["devices"][0]["user"] = "fuqiang"
+    cur["devices"][0]["password"] = "secret"
+    r = client.put("/api/config", json=cur)
+    assert r.status_code == 200
+    assert r.get_json()["ok"] is True
+    # 校验写盘 + 热应用
+    rt = app_mod.get_runtime()
+    assert rt.devices_cfg[0]["password"] == "secret"
+    # GET 应能回显新配置
+    got = client.get("/api/config").get_json()
+    assert got["devices"][0]["password"] == "secret"
+
+
+def test_config_save_invalid(flask_app):
+    client = flask_app.test_client()
+    # 空设备列表 -> 400
+    r = client.put("/api/config", json={"vllm": {}, "devices": []})
+    assert r.status_code == 400
+    # 设备重复 id -> 400
+    cur = client.get("/api/config").get_json()
+    cur["devices"].append(dict(cur["devices"][0]))
+    r2 = client.put("/api/config", json=cur)
+    assert r2.status_code == 400
+    # 设备既无 host 也无 alias -> 400
+    cur2 = client.get("/api/config").get_json()
+    cur2["devices"][0]["host"] = ""
+    cur2["devices"][0]["alias"] = ""
+    r3 = client.put("/api/config", json=cur2)
+    assert r3.status_code == 400

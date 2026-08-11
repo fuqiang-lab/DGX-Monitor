@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+# 本地敏感配置不入库（含 SSH 密码/主机 IP/API key）；用 config.example.json 作模板
+config.json

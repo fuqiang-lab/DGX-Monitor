@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>双机进程查看 - DGX Spark</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+body { padding: 16px; max-width: 1500px; margin: 0 auto; }
+.pc-top { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; }
+.pc-top h1 { font-size:18px; }
+.pc-cols { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+@media (max-width:900px){ .pc-cols{ grid-template-columns:1fr; } }
+.pc-col { background:var(--card); border:1px solid var(--card-border); border-radius:10px; padding:12px 14px; }
+.pc-col h2 { font-size:14px; margin-bottom:10px; }
+.pc-col h2 .muted { font-weight:400; font-size:12px; margin-left:6px; }
+.pc-table { width:100%; border-collapse:collapse; font-size:12px; }
+.pc-table th, .pc-table td { text-align:left; padding:4px 8px; border-bottom:1px solid #232d45; white-space:nowrap; }
+.pc-table th { color:var(--muted); font-weight:500; }
+.pc-table th.sortable { cursor:pointer; user-select:none; }
+.pc-table th.sortable:hover { color:var(--accent); }
+.pc-table td.cmd { max-width:560px; overflow:hidden; text-overflow:ellipsis; font-family:Consolas,monospace; }
+.pc-empty { color:var(--muted); padding:20px; text-align:center; }
+#last-update { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<div class="pc-top">
+  <h1>⚡ 双机全量进程 <span class="muted" style="font-weight:400;font-size:12px">（点击 CPU% / MEM% 表头排序，每 5 秒刷新）</span></h1>
+  <span id="last-update"></span>
+</div>
+<div class="pc-cols" id="cols">
+  <div class="pc-col"><h2 id="title0">加载中…</h2><div id="body0" class="pc-empty">获取数据中…</div></div>
+  <div class="pc-col"><h2 id="title1">加载中…</h2><div id="body1" class="pc-empty">获取数据中…</div></div>
+</div>
+<script src="/processes.js"></script>
+</body>
+</html>

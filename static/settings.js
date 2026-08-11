@@ -1,0 +1,138 @@
+/* 设置页：编辑主机/SSH/vLLM/采集配置，保存后热应用 */
+"use strict";
+(function () {
+  const listEl = document.getElementById("device-list");
+  const form = document.getElementById("cfg-form");
+  const msg = document.getElementById("st-msg");
+  let devices = [];       // 配置中的设备数组
+  let nextId = 100;
+
+  function showMsg(text, ok) {
+    msg.textContent = text;
+    msg.className = "st-msg " + (ok ? "ok" : "err");
+  }
+
+  function deviceRow(d) {
+    d = d || {};
+    const block = document.createElement("div");
+    block.className = "device-block";
+    block.dataset.uid = nextId++;
+    block.innerHTML = `
+      <h3>🤖 主机 ${block.dataset.uid}</h3>
+      <div class="form-grid">
+        <div class="fmt"><label>ID（唯一标识）</label><input class="f-id" value="${esc(d.id || "")}" placeholder="node01"></div>
+        <div class="fmt"><label>显示名</label><input class="f-name" value="${esc(d.name || "")}" placeholder="fq-spark-01"></div>
+        <div class="fmt"><label>角色</label>
+          <select class="f-role">
+            <option value="head"${d.role === "head" ? " selected" : ""}>head（API 主控）</option>
+            <option value="worker"${d.role === "worker" ? " selected" : ""}>worker</option>
+          </select>
+        </div>
+        <div class="fmt"><label>主机地址（IP/域名）</label><input class="f-host" value="${esc(d.host || "")}" placeholder="192.168.0.86"></div>
+        <div class="fmt"><label>SSH 端口</label><input class="f-port" type="number" value="${d.port || 22}" min="1" max="65535"></div>
+        <div class="fmt"><label>SSH 别名（密钥免密回退，可选）</label><input class="f-alias" value="${esc(d.alias || "")}" placeholder="DGX-Spark01"></div>
+        <div class="fmt"><label>SSH 用户名</label><input class="f-user" value="${esc(d.user || "")}" placeholder="fuqiang"></div>
+        <div class="fmt"><label>SSH 密码（留空=用密钥免密）</label><input class="f-pass" type="password" value="${esc(d.password || "")}" placeholder="••••••"></div>
+        <div class="fmt"><label>管理 IP（仅显示）</label><input class="f-mgmt" value="${esc(d.mgmt_ip || "")}" placeholder="192.168.0.86"></div>
+      </div>
+      <div class="actions"><button type="button" class="btn danger btn-del">✕ 删除主机</button></div>
+    `;
+    block.querySelector(".btn-del").addEventListener("click", () => {
+      block.remove();
+    });
+    return block;
+  }
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  }
+
+  document.getElementById("btn-add-device").addEventListener("click", () => {
+    listEl.appendChild(deviceRow({}));
+  });
+
+  // 收集表单值
+  function collect() {
+    const devs = [];
+    listEl.querySelectorAll(".device-block").forEach((b) => {
+      const g = (sel) => b.querySelector(sel).value.trim();
+      devs.push({
+        id: g(".f-id"), name: g(".f-name"), role: g(".f-role"),
+        host: g(".f-host"), port: parseInt(g(".f-port"), 10) || 22,
+        alias: g(".f-alias"), user: g(".f-user"),
+        password: b.querySelector(".f-pass").value,  // 密码不去空格
+        mgmt_ip: g(".f-mgmt"),
+      });
+    });
+    return {
+      devices: devs.filter((dx) => dx.id),
+      collect_interval: parseInt(document.getElementById("collect_interval").value, 10) || 5,
+      history_points: parseInt(document.getElementById("history_points").value, 10) || 600,
+      ssh: {
+        connect_timeout: parseInt(document.getElementById("ssh_connect_timeout").value, 10) || 8,
+        command_timeout: parseInt(document.getElementById("ssh_command_timeout").value, 10) || 90,
+        batch_mode: true,
+      },
+      vllm: {
+        api_base: document.getElementById("vllm_api_base").value.trim(),
+        api_key: document.getElementById("vllm_api_key").value,
+        model: document.getElementById("vllm_model").value.trim(),
+        service: document.getElementById("vllm_service").value.trim(),
+        head_device: document.getElementById("vllm_head").value.trim(),
+        container_name: document.getElementById("vllm_container").value.trim(),
+      },
+      listen: { host: "127.0.0.1", port: 5000 },
+    };
+  }
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = collect();
+    showMsg("保存中…", true);
+    try {
+      const r = await fetch("/api/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && data.ok) {
+        showMsg("✅ " + (data.message || "配置已保存并热应用生效"), true);
+      } else {
+        showMsg("❌ " + (data.error || "HTTP " + r.status), false);
+      }
+    } catch (err) {
+      showMsg("❌ " + err.message, false);
+    }
+  });
+
+  document.getElementById("btn-reload").addEventListener("click", load);
+
+  async function load() {
+    try {
+      const r = await fetch("/api/config", { cache: "no-store" });
+      const cfg = await r.json();
+      listEl.textContent = "";
+      devices = cfg.devices || [];
+      devices.forEach((d) => listEl.appendChild(deviceRow(d)));
+
+      const v = cfg.vllm || {};
+      document.getElementById("vllm_api_base").value = v.api_base || "";
+      document.getElementById("vllm_api_key").value = v.api_key || "";
+      document.getElementById("vllm_model").value = v.model || "";
+      document.getElementById("vllm_service").value = v.service || "";
+      document.getElementById("vllm_head").value = v.head_device || "";
+      document.getElementById("vllm_container").value = v.container_name || "";
+
+      document.getElementById("collect_interval").value = cfg.collect_interval || 5;
+      document.getElementById("history_points").value = cfg.history_points || 600;
+      const ssh = cfg.ssh || {};
+      document.getElementById("ssh_connect_timeout").value = ssh.connect_timeout || 8;
+      document.getElementById("ssh_command_timeout").value = ssh.command_timeout || 90;
+    } catch (err) {
+      showMsg("加载配置失败: " + err.message, false);
+    }
+  }
+
+  load();
+})();
