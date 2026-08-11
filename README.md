@@ -17,11 +17,15 @@
 
 ```bash
 pip install -r requirements.txt
+# 首次使用：从模板复制生成本地配置（填好设备/SSH/vLLM 后运行）
+cp config.example.json config.json   # 或直接见下方「配置说明」
 python app.py                  # 默认仅本机 http://127.0.0.1:5000
 python app.py --host 0.0.0.0   # 允许局域网访问（可选）
 ```
 
 打开 `http://127.0.0.1:5000` 即可看到仪表盘。数据每 5 秒自动刷新。
+
+> `config.json` 含 SSH 密码/主机 IP/API key 等敏感信息，**已加入 .gitignore 不入库**；仓库只保留脱敏模板 `config.example.json`，克隆后复制并填写即可。
 
 ## 访问范围（可选）
 
