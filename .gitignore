@@ -5,3 +5,6 @@ __pycache__/
 venv/
 # 本地敏感配置不入库（含 SSH 密码/主机 IP/API key）；用 config.example.json 作模板
 config.json
+# 启动脚本运行产物
+.dgx-monitor.pid
+.dgx-monitor.log
