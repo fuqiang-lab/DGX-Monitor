@@ -390,6 +390,28 @@ async function refreshCharts() {
     lineSeries("运行中", running.points, "#4f9cf9"),
     lineSeries("等待中", waiting.points, "#f0a33c"),
   ], ""));
+
+  // 有线 & WiFi 网络流量（双机独立画线）：每台设备的有线/WiFi 各画一条
+  // 总流量（RX+TX 经 mergeSum 合并），风格与 fabric 图一致
+  const WIRED = "enp1s0f0np0", WIFI = "wlP9s9";
+  const [[wrxA], [wtxA], [wrxB], [wtxB]] = await Promise.all([
+    fetchJson(`/api/history/${a}/net_rx_${WIRED}`),
+    fetchJson(`/api/history/${a}/net_tx_${WIRED}`),
+    fetchJson(`/api/history/${b}/net_rx_${WIRED}`),
+    fetchJson(`/api/history/${b}/net_tx_${WIRED}`),
+  ]).then((rs) => rs.map((r) => [r.points]));
+  const [[firxA], [fitxA], [firxB], [fitxB]] = await Promise.all([
+    fetchJson(`/api/history/${a}/net_rx_${WIFI}`),
+    fetchJson(`/api/history/${a}/net_tx_${WIFI}`),
+    fetchJson(`/api/history/${b}/net_rx_${WIFI}`),
+    fetchJson(`/api/history/${b}/net_tx_${WIFI}`),
+  ]).then((rs) => rs.map((r) => [r.points]));
+  ensureChart("chart-netall").setOption(timeOption([
+    lineSeries(`${deviceName(a)} 有线`, mergeSum(wrxA, wtxA), "#4f9cf9"),
+    lineSeries(`${deviceName(b)} 有线`, mergeSum(wrxB, wtxB), "#3ecf7a"),
+    lineSeries(`${deviceName(a)} WiFi`, mergeSum(firxA, fitxA), "#f0a33c"),
+    lineSeries(`${deviceName(b)} WiFi`, mergeSum(firxB, fitxB), "#e5534b"),
+  ], "B/s"));
 }
 
 /* ---------- 数据获取 ---------- */
