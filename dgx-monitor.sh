@@ -150,25 +150,27 @@ menu() {
       echo "   2) ⏹ 停止"
       echo "   3) 📋 查看状态"
       echo "   0) 退出"
-      hint="1-3"
+      read -r -p " 请选择 [1-3]: " choice
+      case "$choice" in
+        1) restart ;;
+        2) stop ;;
+        3) status ;;
+        0|"") exit 0 ;;
+        *) echo " (请输入有效数字)" ;;
+      esac
     else
       echo " 当前: ○ 未运行"
       echo "   1) ▶ 前台启动（占用此终端）"
       echo "   2) ⚙ 后台启动"
       echo "   0) 退出"
-      hint="1-2"
+      read -r -p " 请选择 [1-2]: " choice
+      case "$choice" in
+        1) start_foreground ;;
+        2) start_background ;;
+        0|"") exit 0 ;;
+        *) echo " (请输入有效数字)" ;;
+      esac
     fi
-    read -r -p " 请选择 [$hint]: " choice
-    case "$choice" in
-      1) if pid_alive; then restart; else
-           read -r -p " 前台或后台？(f=前台/b=后台): " m
-           if [ "$m" = "b" ] || [ "$m" = "B" ]; then start_background; else start_foreground; fi
-         fi ;;
-      2) if pid_alive; then stop; else start_background; fi ;;
-      3) if pid_alive; then status; else echo " (无效选项)"; fi ;;
-      0|"") exit 0 ;;
-      *) echo " (请输入有效数字)" ;;
-    esac
   done
 }
 
