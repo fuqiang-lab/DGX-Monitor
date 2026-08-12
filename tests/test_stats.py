@@ -95,6 +95,14 @@ def test_token_stats_avg_and_reset(monkeypatch, flask_app):
     assert abs(v["gen_avg_tps"] - 10.0) < 1e-6
 
 
+def test_api_stats_reset_accepts_plain_post(flask_app):
+    """前端 postAction 用无 body 的 POST 调用，需返回 200（而非 405）。"""
+    client = flask_app.test_client()
+    r = client.post("/api/stats/reset")
+    assert r.status_code == 200
+    assert r.get_json()["ok"] is True
+
+
 def test_token_stats_vllm_gone_keeps_avg_none(monkeypatch, flask_app):
     rt = app_mod.get_runtime()
     clock = {"t": 1000.0}

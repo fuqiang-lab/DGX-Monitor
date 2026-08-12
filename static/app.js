@@ -511,9 +511,13 @@ async function postAction(url, okMsg) {
   const r = await fetch(url, { method: "POST" });
   const data = await r.json().catch(() => ({}));
   if (r.ok) {
-    showModal("任务已触发", okMsg + "\n任务 ID: " + (data.task_id || "-") + "\n可在「最近任务」中查看进度。");
+    const tid = data.task_id;
+    showModal("操作成功",
+      okMsg + (tid ? "\n任务 ID: " + tid + "\n可在「最近任务」中查看进度。" : ""));
   } else {
-    showModal("操作失败", data.error || "HTTP " + r.status + " — 请检查设备端权限配置。");
+    // 优先展示后端返回的具体错误；否则用通用提示帮助定位（如服务未加载最新代码）
+    showModal("操作失败",
+      data.error || `HTTP ${r.status} — 后端处理请求失败，请确认服务已加载最新代码（必要时重启监测服务后重试）。`);
   }
   setTimeout(poll, 500);
 }
