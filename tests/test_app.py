@@ -36,7 +36,7 @@ def flask_app(tmp_path):
 def test_index_served(flask_app):
     r = flask_app.test_client().get("/")
     assert r.status_code == 200
-    assert "DGX Spark 监控仪表盘" in r.get_data(as_text=True)
+    assert "DGX Spark 集群监控仪表盘" in r.get_data(as_text=True)
 
 
 def test_api_config(flask_app):

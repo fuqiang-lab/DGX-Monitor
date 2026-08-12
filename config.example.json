@@ -13,6 +13,10 @@
   },
   "collect_interval": 5,
   "history_points": 600,
+  "storage": {
+    "db_path": "data/metrics.db",
+    "retention_days": 0
+  },
   "devices": [
     {
       "id": "node01",

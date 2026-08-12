@@ -115,6 +115,8 @@ header h1 { font-size: 20px; }
 .chart-card { background: var(--card); border: 1px solid var(--card-border); border-radius: 10px; padding: 12px; }
 .chart-card h3 { font-size: 13px; color: var(--muted); margin-bottom: 6px; }
 .chart { height: 220px; }
+/* 跨满整行的图表卡片（温度图：置于图表区末尾，铺满页面宽度） */
+.chart-card.full { grid-column: 1 / -1; }
 
 /* 任务列表 */
 #task-list { list-style: none; }

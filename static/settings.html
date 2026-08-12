@@ -67,7 +67,8 @@ form .card { margin-bottom:14px; }
     <div class="group-title">⏱ 采集</div>
     <div class="form-grid">
       <div class="fmt"><label>采集间隔（秒）</label><input id="collect_interval" type="number" min="2"></div>
-      <div class="fmt"><label>历史点数</label><input id="history_points" type="number" min="50"></div>
+      <div class="fmt"><label>历史点数（内存图）</label><input id="history_points" type="number" min="50"></div>
+      <div class="fmt"><label>数据保留天数（0=永久保存）</label><input id="retention_days" type="number" min="0" placeholder="0"></div>
       <div class="fmt"><label>SSH 连接超时（秒）</label><input id="ssh_connect_timeout" type="number" min="1"></div>
       <div class="fmt"><label>SSH 命令超时（秒）</label><input id="ssh_command_timeout" type="number" min="5"></div>
     </div>

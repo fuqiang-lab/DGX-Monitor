@@ -1,4 +1,4 @@
-/* DGX Spark 监控仪表盘 — 前端逻辑 */
+/* DGX Spark 集群监控仪表盘 — 前端逻辑 */
 "use strict";
 
 const POLL = Math.max(3, (window.__collectInterval || 5));
@@ -326,10 +326,10 @@ function fmtAxis(v, unit) {
   }
   return Number(v).toFixed(0) + (unit || "");
 }
-function lineSeries(name, points, color, unit) {
+function lineSeries(name, points, color, unit, dash) {
   return {
     name, type: "line", showSymbol: false, smooth: true,
-    lineStyle: { width: 1.5 }, itemStyle: { color },
+    lineStyle: { width: 1.5, type: dash || "solid" }, itemStyle: { color },
     data: (points || []).map((p) => [p[0] * 1000, p[1]]),
   };
 }
@@ -367,6 +367,21 @@ async function refreshCharts() {
     lineSeries(deviceName(a), gpu[0].points, "#4f9cf9"),
     lineSeries(deviceName(b), gpu[1].points, "#3ecf7a"),
   ], "%"));
+
+  // 设备温度：CPU/GPU 合并为一张图，置于图表区末尾；
+  // 每台设备一种颜色，CPU 实线 / GPU 虚线
+  const TEMP_COLORS = ["#4f9cf9", "#3ecf7a", "#f0a33c", "#e5534b"];
+  const tempSeries = [];
+  for (let i = 0; i < ids.length; i++) {
+    const color = TEMP_COLORS[i % TEMP_COLORS.length];
+    const [cpuT, gpuT] = await Promise.all([
+      fetchJson(`/api/history/${ids[i]}/cpu_temp`),
+      fetchJson(`/api/history/${ids[i]}/gpu_temp`),
+    ]);
+    tempSeries.push(lineSeries(`${deviceName(ids[i])} CPU`, cpuT.points, color, "°C"));
+    tempSeries.push(lineSeries(`${deviceName(ids[i])} GPU`, gpuT.points, color, "°C", "dashed"));
+  }
+  ensureChart("chart-temp").setOption(timeOption(tempSeries, "°C"));
 
   const mem = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/mem_pct`)));
   ensureChart("chart-mem").setOption(timeOption([

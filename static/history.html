@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>历史数据查询 - DGX Spark</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+body { padding: 16px; max-width: 1100px; margin: 0 auto; }
+.hs-top { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; }
+.hs-top h1 { font-size:18px; }
+.hs-meta { display:flex; gap:18px; flex-wrap:wrap; margin-bottom:14px; font-size:12px; color:var(--muted); }
+.hs-meta b { color:var(--text); font-weight:600; }
+.hs-form { display:grid; grid-template-columns:1fr 1fr 1fr 1fr auto; gap:10px; align-items:end; margin-bottom:14px; }
+@media (max-width:800px){ .hs-form{ grid-template-columns:1fr 1fr; } }
+.hs-form .fmt { display:flex; flex-direction:column; gap:4px; }
+.hs-form label { font-size:12px; color:var(--muted); }
+.hs-form select, .hs-form input {
+  background:#0f1624; border:1px solid var(--card-border); color:var(--text);
+  border-radius:6px; padding:7px 9px; font-size:13px; width:100%;
+}
+.hs-table-wrap { max-height: 520px; overflow:auto; }
+.hs-table { width:100%; border-collapse:collapse; font-size:12px; }
+.hs-table th { position:sticky; top:0; background:var(--card); color:var(--muted); font-weight:500; }
+.hs-table th, .hs-table td { text-align:left; padding:5px 10px; border-bottom:1px solid #232d45; white-space:nowrap; }
+.hs-empty { color:var(--muted); padding:24px; text-align:center; }
+.hs-msg { padding:8px 12px; border-radius:6px; margin-bottom:12px; display:none; font-size:13px; }
+.hs-msg.ok { display:block; background:rgba(62,207,122,.15); color:var(--ok); }
+.hs-msg.err { display:block; background:rgba(229,83,75,.15); color:var(--danger); }
+.hs-actions { display:flex; gap:10px; margin-bottom:14px; }
+</style>
+</head>
+<body>
+<div class="hs-top">
+  <h1>📀 历史数据查询 / 导出</h1>
+  <a href="/" class="btn">← 返回仪表盘</a>
+</div>
+
+<div class="hs-meta">
+  <span>数据库：<b id="meta-db">-</b></span>
+  <span>保留天数：<b id="meta-retention">-</b></span>
+  <span>数据行数：<b id="meta-count">-</b></span>
+</div>
+
+<div id="hs-msg" class="hs-msg"></div>
+
+<div class="card" style="padding:14px;">
+  <div class="hs-form">
+    <div class="fmt"><label>设备</label><select id="h-device"></select></div>
+    <div class="fmt"><label>指标</label><select id="h-metric"></select></div>
+    <div class="fmt"><label>开始时间（Unix 秒，可空）</label><input id="h-start" type="number" placeholder="留空=不限"></div>
+    <div class="fmt"><label>结束时间（Unix 秒，可空）</label><input id="h-end" type="number" placeholder="留空=不限"></div>
+    <button type="button" id="h-query" class="btn ok">查询</button>
+  </div>
+  <div class="hs-actions">
+    <button type="button" id="h-export" class="btn">⬇ 导出当前查询为 CSV</button>
+    <button type="button" id="h-export-all" class="btn warn">⬇ 导出全部数据 CSV</button>
+    <button type="button" id="h-clear" class="btn danger">🗑 清空全部历史</button>
+  </div>
+</div>
+
+<div class="card" style="padding:14px;">
+  <div class="hs-table-wrap"><table class="hs-table" id="h-table">
+    <thead><tr><th>时间</th><th>设备</th><th>指标</th><th>数值</th></tr></thead>
+    <tbody><tr><td colspan="4" class="hs-empty">请选择条件查询</td></tr></tbody>
+  </table></div>
+</div>
+
+<script src="/auth.js"></script>
+<script src="/history.js"></script>
+</body>
+</html>

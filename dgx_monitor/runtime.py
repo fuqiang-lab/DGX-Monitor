@@ -11,7 +11,7 @@ import uuid
 from collections import deque
 
 from .collector import DeviceCollector
-from .store import MetricsStore
+from .store import MetricsStore, SQLiteStore
 from .control import TaskManager
 
 
@@ -21,6 +21,10 @@ class Runtime:
         self.generation: int = 0
         self.state: dict = self._init_state(cfg)
         self.store = MetricsStore(int(cfg.get("history_points", 600)))
+        self.persist = SQLiteStore(
+            cfg.get("storage", {}).get("db_path", "data/metrics.db"),
+            retention_days=cfg.get("storage", {}).get("retention_days", 0),
+        )
         self.tasks = TaskManager()
         self.cfg_path = None
         self._ssb = None
@@ -68,6 +72,9 @@ class Runtime:
         self.state = new_state
         self.collectors = new_collectors
         self.store = MetricsStore(int(new_cfg.get("history_points", 600)))
+        # 持久化存储：沿指向原文件（不改路径），仅刷新保留天数
+        self.persist.retention_days = int(
+            new_cfg.get("storage", {}).get("retention_days", 0) or 0)
         self.last_power_check = 0.0
         self.generation += 1
 

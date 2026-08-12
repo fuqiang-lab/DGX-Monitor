@@ -1,9 +1,11 @@
 """历史指标环形缓冲：按 (设备, 指标名) 保存带时间戳的序列，供前端图表。"""
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from collections import deque
+from pathlib import Path
 
 
 class MetricsStore:
@@ -31,3 +33,111 @@ class MetricsStore:
             if not buf:
                 return []
             return [[ts, v] for ts, v in buf]
+
+
+# 已知指标名（用于历史查询/导出页的白名单校验，避免任意 metric 注入查询）
+KNOWN_METRICS = {
+    "cpu_pct", "gpu_util", "gpu_temp", "cpu_temp", "mem_pct",
+    "vllm_running", "vllm_waiting",
+}
+
+
+class SQLiteStore:
+    """持久化历史指标（单文件 SQLite）。
+
+    与内存 MetricsStore 并行：后者服务实时图表，本类负责长期落盘供后期分析。
+    - 表 metrics(ts, device_id, metric, value)，主键 (ts, device_id, metric) 防重复写入
+    - 保留策略：retention_days>0 时按天清理过期行；0 表示永久保存
+    - 线程安全：内部串行化写入；清理低频执行（默认每 6 小时一次）
+    """
+
+    def __init__(self, db_path: str | Path, retention_days: int = 0,
+                 cleanup_every_sec: int = 6 * 3600):
+        self.db_path = str(db_path)
+        self.retention_days = int(retention_days or 0)
+        self._cleanup_every = int(cleanup_every_sec)
+        self._next_cleanup = 0.0
+        self._lock = threading.Lock()
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS metrics ("
+            " ts INTEGER NOT NULL,"
+            " device_id TEXT NOT NULL,"
+            " metric TEXT NOT NULL,"
+            " value REAL NOT NULL,"
+            " PRIMARY KEY (ts, device_id, metric)) WITHOUT ROWID"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_metrics_lookup "
+            "ON metrics (device_id, metric, ts)"
+        )
+        self._conn.commit()
+
+    def append(self, device_id: str, metric: str, value: float | None) -> None:
+        if value is None:
+            return
+        # 用毫秒时间戳存储，避免同秒多次采样被主键去重；查询接口统一转回秒
+        now = int(time.time() * 1000)
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO metrics (ts, device_id, metric, value) "
+                "VALUES (?,?,?,?)",
+                (now, device_id, metric, float(value)),
+            )
+            self._conn.commit()
+            self._maybe_cleanup(int(time.time()))
+
+    def _maybe_cleanup(self, now: int) -> None:
+        if self.retention_days <= 0:
+            return
+        if now < self._next_cleanup:
+            return
+        self._next_cleanup = now + self._cleanup_every
+        cutoff_ms = (now - self.retention_days * 86400) * 1000
+        self._conn.execute("DELETE FROM metrics WHERE ts < ?", (cutoff_ms,))
+        self._conn.commit()
+
+    def series(self, device_id: str, metric: str,
+               start_ts: int | None = None, end_ts: int | None = None,
+               limit: int = 100000) -> list[list[float]]:
+        """按时间范围查询，返回 [[ts, value], ...]（ts 为秒）。"""
+        sql = "SELECT ts, value FROM metrics WHERE device_id=? AND metric=?"
+        args: list = [device_id, metric]
+        if start_ts is not None:
+            sql += " AND ts >= ?"
+            args.append(int(start_ts) * 1000)
+        if end_ts is not None:
+            sql += " AND ts <= ?"
+            args.append(int(end_ts) * 1000)
+        sql += " ORDER BY ts ASC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return [[ts / 1000.0, v] for ts, v in rows]
+
+    def device_list(self, metric: str | None = None) -> list[str]:
+        """列出有持久化数据的设备 id（可按指标过滤）。"""
+        sql = "SELECT DISTINCT device_id FROM metrics"
+        args: list = []
+        if metric:
+            sql += " WHERE metric=?"
+            args.append(metric)
+        with self._lock:
+            return [r[0] for r in self._conn.execute(sql, args).fetchall()]
+
+    def metric_list(self) -> list[str]:
+        """列出已持久化的指标名。"""
+        with self._lock:
+            return [r[0] for r in self._conn.execute(
+                "SELECT DISTINCT metric FROM metrics").fetchall()]
+
+    def count(self) -> int:
+        with self._lock:
+            return self._conn.execute("SELECT COUNT(*) FROM metrics").fetchone()[0]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM metrics")
+            self._conn.commit()

@@ -68,6 +68,10 @@
       devices: devs.filter((dx) => dx.id),
       collect_interval: parseInt(document.getElementById("collect_interval").value, 10) || 5,
       history_points: parseInt(document.getElementById("history_points").value, 10) || 600,
+      storage: {
+        db_path: "data/metrics.db",
+        retention_days: parseInt(document.getElementById("retention_days").value, 10) || 0,
+      },
       ssh: {
         connect_timeout: parseInt(document.getElementById("ssh_connect_timeout").value, 10) || 8,
         command_timeout: parseInt(document.getElementById("ssh_command_timeout").value, 10) || 90,
@@ -128,6 +132,8 @@
 
       document.getElementById("collect_interval").value = cfg.collect_interval || 5;
       document.getElementById("history_points").value = cfg.history_points || 600;
+      document.getElementById("retention_days").value =
+        (cfg.storage && cfg.storage.retention_days != null) ? cfg.storage.retention_days : 0;
       const ssh = cfg.ssh || {};
       document.getElementById("ssh_connect_timeout").value = ssh.connect_timeout || 8;
       document.getElementById("ssh_command_timeout").value = ssh.command_timeout || 90;

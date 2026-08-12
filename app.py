@@ -22,6 +22,7 @@ from flask import Flask, jsonify, request, send_from_directory
 from dgx_monitor.collector import fetch_all_processes
 from dgx_monitor.control import check_power_auth, device_power, vllm_control
 from dgx_monitor.runtime import Runtime, get_runtime, set_runtime
+from dgx_monitor.store import KNOWN_METRICS
 from dgx_monitor import vllm as vllm_mod
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -63,6 +64,7 @@ def _public_config(cfg: dict) -> dict:
         "ssh": {k: ssh.get(k) for k in ssh_keys},
         "collect_interval": cfg.get("collect_interval", 5),
         "history_points": cfg.get("history_points", 600),
+        "storage": cfg.get("storage", {"db_path": "data/metrics.db", "retention_days": 0}),
         "devices": devices,
         "vllm": vllm_view,
     }
@@ -144,11 +146,27 @@ def _tick() -> None:
             store.append(did, "cpu_pct", cpu.get("pct"))
             store.append(did, "gpu_util", gpu.get("util"))
             store.append(did, "gpu_temp", gpu.get("temp"))
+            # CPU 温度取 ACPI 热区最大值（与设备卡片展示口径一致）
+            acpitz = data.get("hardware", {}).get("temps", {}).get("acpitz") or []
+            if acpitz:
+                store.append(did, "cpu_temp", max(acpitz))
             if mem.get("total"):
                 store.append(did, "mem_pct", round(mem["used"] / mem["total"] * 100, 1))
             for iface, rates in data.get("net_rate", {}).items():
                 store.append(did, f"net_rx_{iface}", rates.get("rx_bps"))
                 store.append(did, f"net_tx_{iface}", rates.get("tx_bps"))
+            # 持久化：全部指标落盘到 SQLite，供后期分析
+            cpa = rt.persist
+            cpa.append(did, "cpu_pct", cpu.get("pct"))
+            cpa.append(did, "gpu_util", gpu.get("util"))
+            cpa.append(did, "gpu_temp", gpu.get("temp"))
+            if acpitz:
+                cpa.append(did, "cpu_temp", max(acpitz))
+            if mem.get("total"):
+                cpa.append(did, "mem_pct", round(mem["used"] / mem["total"] * 100, 1))
+            for iface, rates in data.get("net_rate", {}).items():
+                cpa.append(did, f"net_rx_{iface}", rates.get("rx_bps"))
+                cpa.append(did, f"net_tx_{iface}", rates.get("tx_bps"))
     except Exception:  # noqa: BLE001 - 单轮采集异常不退出
         pass
 
@@ -191,6 +209,8 @@ def _tick() -> None:
         m = vstatus.get("metrics", {})
         store.append(head_id, "vllm_running", m.get("running"))
         store.append(head_id, "vllm_waiting", m.get("waiting"))
+        rt.persist.append(head_id, "vllm_running", m.get("running"))
+        rt.persist.append(head_id, "vllm_waiting", m.get("waiting"))
 
     # 低频刷新电源权限（每 30s；首次立即检测）
     now_t = time.time()
@@ -283,6 +303,10 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
     def settings():
         return send_from_directory(app.static_folder, "settings.html")
 
+    @app.get("/history")
+    def history_page():
+        return send_from_directory(app.static_folder, "history.html")
+
     # ---- 只读 API ----
     @app.get("/api/config")
     def api_config():
@@ -323,8 +347,115 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
 
     @app.get("/api/history/<device_id>/<metric>")
     def api_history(device_id: str, metric: str):
+        """实时图数据源：以 SQLite 持久化历史为基础回填，内存最新点兜底合并。
+
+        返回最近 window 秒（默认 history_points × collect_interval）内的数据，
+        使每次重启后实时曲线能自动衔接 SQLite 中已存在的历史，不再断档。
+        窗口长度前端无感知；数据按时间升序、去重返回 [[ts, value], ...]。
+        """
         rt = get_runtime()
-        return jsonify({"points": rt.store.series(device_id, metric)})
+        window = int(request.args.get("window", 0) or 0)
+        if window <= 0:
+            window = rt.store._max * rt.interval
+        start = int(time.time()) - window
+        # SQLite 历史为主（含重启前数据），内存当前进程的实时点兜底合并。
+        # 时间戳统一为秒（浮点），内存最新点覆盖同秒的 SQLite 值。
+        merged: dict[float, float] = {}
+        try:
+            for ts, v in rt.persist.series(device_id, metric, start_ts=start):
+                merged[float(ts)] = v
+        except Exception:  # noqa: BLE001 - 持久化不可用时退化为纯内存
+            merged = {}
+        for ts, v in rt.store.series(device_id, metric):
+            if ts >= start:
+                merged[float(ts)] = v
+        return jsonify({"points": [[ts, v] for ts, v in
+                                   sorted(merged.items(), key=lambda x: x[0])]})
+
+    # ---- 持久化历史查询 / 导出 ----
+    @app.get("/api/persist/meta")
+    def api_persist_meta():
+        """持久化存储概览：可用设备、指标、行数、保留天数。"""
+        rt = get_runtime()
+        pridev = rt.persist.device_list()
+        metr = sorted(rt.persist.metric_list())
+        return jsonify({
+            "db_path": rt.persist.db_path,
+            "retention_days": rt.persist.retention_days,
+            "count": rt.persist.count(),
+            "devices": pridev,
+            "metrics": metr,
+        })
+
+    @app.get("/api/persist/query")
+    def api_persist_query():
+        """按设备+指标+时间范围查询持久化数据，返回 [[ts, value], ...]。
+        参数: device_id, metric(必填); start, end(Unix 秒, 可选); limit(可选, 默认20000)。"""
+        rt = get_runtime()
+        device_id = request.args.get("device_id", "")
+        metric = request.args.get("metric", "")
+        if not device_id or not metric:
+            return jsonify({"error": "device_id 与 metric 必填"}), 400
+        if metric not in KNOWN_METRICS and not metric.startswith("net_"):
+            return jsonify({"error": f"不受支持的指标: {metric}"}), 400
+        start = request.args.get("start", type=int)
+        end = request.args.get("end", type=int)
+        limit = request.args.get("limit", default=20000, type=int)
+        limit = max(1, min(limit, 500000))
+        points = rt.persist.series(device_id, metric, start_ts=start, end_ts=end,
+                                   limit=limit)
+        return jsonify({"points": points})
+
+    @app.get("/api/persist/export.csv")
+    def api_persist_export():
+        """导出持久化数据为 CSV（可多设备/多指标，按时间排序）。
+        参数: device_id、metric 可重复（device_id 用逗号分隔的列表参数）；
+        start/end 可选; 返回 text/csv，列: ts, device_id, metric, value。"""
+        rt = get_runtime()
+        devices = [d for d in (request.args.get("device_id") or "").split(",") if d]
+        metrics = [m for m in (request.args.get("metric") or "").split(",") if m]
+        if not devices or not metrics:
+            return jsonify({"error": "device_id 与 metric 至少各一项"}), 400
+        for m in metrics:
+            if m not in KNOWN_METRICS and not m.startswith("net_"):
+                return jsonify({"error": f"不受支持的指标: {m}"}), 400
+        start = request.args.get("start", type=int)
+        end = request.args.get("end", type=int)
+        limit = request.args.get("limit", default=200000, type=int)
+        limit = max(1, min(limit, 1000000))
+
+        import csv as _csv
+        import io
+        from datetime import datetime, timezone
+        buf = io.StringIO()
+        writer = _csv.writer(buf)
+        writer.writerow(["ts", "datetime", "device_id", "metric", "value"])
+        remaining = limit
+        for dev in devices:
+            for met in metrics:
+                pts = rt.persist.series(dev, met, start_ts=start, end_ts=end,
+                                        limit=remaining)
+                for ts, v in pts:
+                    iso = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+                    writer.writerow([ts, iso, dev, met, v])
+                    remaining -= 1
+                    if remaining <= 0:
+                        break
+                if remaining <= 0:
+                    break
+            if remaining <= 0:
+                break
+        from flask import Response
+        return Response(buf.getvalue(), mimetype="text/csv",
+                        headers={"Content-Disposition":
+                                 "attachment; filename=metrics.csv"})
+
+    @app.get("/api/persist/clear")
+    def api_persist_clear():
+        """清空全部持久化历史数据（危险操作）。"""
+        rt = get_runtime()
+        rt.persist.clear()
+        return jsonify({"ok": True, "message": "持久化历史数据已清空"})
 
     @app.get("/api/vllm/logs")
     def api_vllm_logs():

@@ -128,3 +128,40 @@ def test_token_stats_vllm_gone_keeps_avg_none(monkeypatch, flask_app):
     assert v["gen_total"] is None
     # 基线仍在：vLLM 恢复后继续正确累积
     assert rt.state["token_stats"]["reset_ts"] == 1000.0
+
+
+def test_tick_stores_cpu_gpu_temp_history(monkeypatch, flask_app):
+    """温度曲线数据源：cpu_temp 取 acpitz 最大值、gpu_temp 取 GPU 温度。"""
+    rt = app_mod.get_runtime()
+    clock = {"t": 1000.0}
+
+    def fake_collect():
+        return {
+            "online": True,
+            "cpu": {"pct": 10.0},
+            "gpu": {"temp": 52.0, "util": 5.0},
+            "mem": {"total": 1000, "used": 400},
+            "hardware": {"temps": {"acpitz": [61.0, 63.5]}},
+            "net_rate": {},
+        }
+
+    monkeypatch.setattr(rt.collectors["spark01"], "collect", fake_collect)
+    # spark02 无 acpitz 温度数据（在线但缺少温度来源）
+    monkeypatch.setattr(rt.collectors["spark02"], "collect",
+                        lambda: {"online": True, "cpu": {}, "gpu": {},
+                                 "mem": {}, "hardware": {"temps": {}}, "net_rate": {}})
+    monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", lambda *a, **k: {
+        "reachable": False, "metrics": {}})
+    monkeypatch.setattr("dgx_monitor.collector.ssh.run",
+                        lambda *a, **k: type("R", (), {"ok": False, "stdout": "",
+                                                       "stderr": "x", "returncode": 1})())
+    monkeypatch.setattr(app_mod.time, "time", lambda: clock["t"])
+
+    app_mod._tick()
+
+    cpu_pts = rt.store.series("spark01", "cpu_temp")
+    gpu_pts = rt.store.series("spark01", "gpu_temp")
+    assert cpu_pts and cpu_pts[-1][1] == 63.5   # acpitz 最大值
+    assert gpu_pts and gpu_pts[-1][1] == 52.0
+    # 无 acpitz 数据时不写入
+    assert rt.store.series("spark02", "cpu_temp") == []

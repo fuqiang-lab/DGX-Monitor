@@ -3,13 +3,14 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DGX Spark 监控仪表盘</title>
+<title>DGX Spark 集群监控仪表盘</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <header>
-  <h1>⚡ DGX Spark 监控仪表盘</h1>
+  <h1>⚡ DGX Spark 集群监控仪表盘</h1>
   <div class="header-right">
+    <a class="btn" href="/history" style="font-size:13px;padding:4px 12px;">📀 历史</a>
     <a class="btn" href="/settings" style="font-size:13px;padding:4px 12px;">⚙ 设置</a>
     <span id="model-info" class="muted"></span>
     <span id="refresh-time" class="muted"></span>
@@ -49,6 +50,7 @@
   <div class="chart-card"><h3>fabric 网络吞吐（双机合计）</h3><div id="chart-net" class="chart"></div></div>
   <div class="chart-card"><h3>有线 &amp; WiFi 网络流量（双机）</h3><div id="chart-netall" class="chart"></div></div>
   <div class="chart-card"><h3>vLLM 请求数</h3><div id="chart-req" class="chart"></div></div>
+  <div class="chart-card full"><h3>设备温度（CPU / GPU）</h3><div id="chart-temp" class="chart"></div></div>
 </section>
 
 <!-- 任务列表 -->

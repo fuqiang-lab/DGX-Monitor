@@ -8,3 +8,8 @@ config.json
 # 启动脚本运行产物
 .dgx-monitor.pid
 .dgx-monitor.log
+# 持久化历史数据（SQLite）— 运行期产生的数据文件，不入库
+data/
+*.db
+*.db-wal
+*.db-shm
