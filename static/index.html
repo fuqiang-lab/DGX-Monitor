@@ -47,8 +47,8 @@
   <div class="chart-card"><h3>CPU 使用率</h3><div id="chart-cpu" class="chart"></div></div>
   <div class="chart-card"><h3>GPU 利用率</h3><div id="chart-gpu" class="chart"></div></div>
   <div class="chart-card"><h3>内存使用率</h3><div id="chart-mem" class="chart"></div></div>
-  <div class="chart-card"><h3>fabric 网络吞吐（双机合计）</h3><div id="chart-net" class="chart"></div></div>
-  <div class="chart-card"><h3>有线 &amp; WiFi 网络流量（双机）</h3><div id="chart-netall" class="chart"></div></div>
+  <div class="chart-card"><h3>fabric 网络吞吐（合计）</h3><div id="chart-net" class="chart"></div></div>
+  <div class="chart-card"><h3>有线 &amp; WiFi 网络流量</h3><div id="chart-netall" class="chart"></div></div>
   <div class="chart-card"><h3>vLLM 请求数</h3><div id="chart-req" class="chart"></div></div>
   <div class="chart-card full"><h3>设备温度（CPU / GPU）</h3><div id="chart-temp" class="chart"></div></div>
 </section>
@@ -70,14 +70,14 @@
         <button id="btn-shutdown-all" class="btn danger">⏻ 一键关机</button>
         <button id="btn-reboot-all" class="btn warn">🔄 一键重启</button>
       </div>
-      <div class="pc-note muted">一键操作顺序：先停止 vLLM → 再按 fq-spark-02 → fq-spark-01 依次执行。关机后需人工开机恢复。</div>
+      <div class="pc-note muted">一键操作顺序：先停止 vLLM → 再按 worker → head 顺序依次执行各设备。关机后需人工开机恢复。</div>
 
       <div class="pc-group">
         <div class="pc-group-title">🧠 vLLM 服务控制 <span class="muted">（冷启动约 8-10 分钟）</span></div>
         <div class="pc-actions">
-          <button class="btn ok" data-vllm="start" title="启动双机 vLLM（冷启动约 8-10 分钟）">▶ 启动</button>
-          <button class="btn warn" data-vllm="restart" title="重启双机 vLLM">↻ 重启</button>
-          <button class="btn danger" data-vllm="stop" title="停止双机 vLLM">⏹ 停止</button>
+          <button class="btn ok" data-vllm="start" title="启动 vLLM（冷启动约 8-10 分钟）">▶ 启动</button>
+          <button class="btn warn" data-vllm="restart" title="重启 vLLM">↻ 重启</button>
+          <button class="btn danger" data-vllm="stop" title="停止 vLLM">⏹ 停止</button>
         </div>
       </div>
 

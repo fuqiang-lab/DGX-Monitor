@@ -1,16 +1,15 @@
-/* 双机进程查看页：读取 /api/processes/<id> 每机全量进程，并排展示，表头 CPU/MEM 可点排序 */
+/* 设备进程查看页：读取 /api/processes/<id> 每台设备全量进程，动态列并排展示，表头 CPU/MEM 可点排序 */
 "use strict";
 (function () {
   const POLL_MS = 5000;
-  const titles = [document.getElementById("title0"), document.getElementById("title1")];
-  const bodies = [document.getElementById("body0"), document.getElementById("body1")];
+  const colsEl = document.getElementById("cols");
   const lastUpdate = document.getElementById("last-update");
 
-  // 每列独立排序状态：{ key: 'cpu'|'mem'|null, dir: 1(降)|-1(升) }
-  const sortState = [{ key: null, dir: 1 }, { key: null, dir: 1 }];
-  // 每列缓存：原始进程数组 + 设备对象（排序/重渲染用）
-  const procsCache = [[], []];
-  const deviceCache = [{}, {}];
+  // 动态列：每列一个索引，维护排序状态 / 进程缓存 / 设备对象
+  const idxs = [];              // 设备 id 数组（与列一一对应）
+  const sortState = [];         // 每列 { key, dir }
+  const procsCache = [];        // 每列进程数组
+  const deviceCache = [];       // 每列设备对象
 
   function esc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({
@@ -54,20 +53,22 @@
   }
 
   function renderCol(idx, device) {
+    const title = deviceCache[idx].titleEl;
+    const body = deviceCache[idx].bodyEl;
     const hasProcs = procsCache[idx].length > 0;
-    titles[idx].innerHTML = (device.name || device.id) +
+    title.innerHTML = (device.name || device.id) +
       (device.role === "head" ? " <span class='role'>head/API</span>" : " <span class='role worker'>worker</span>") +
       ` <span class='muted'>(${hasProcs ? procsCache[idx].length : 0} 个进程)</span>`;
     if (!device.online) {
-      bodies[idx].innerHTML = "<div class='pc-empty'>⚠ 设备离线：" + esc(device.error || "") + "</div>";
+      body.innerHTML = "<div class='pc-empty'>⚠ 设备离线：" + esc(device.error || "") + "</div>";
       return;
     }
     if (!hasProcs) {
-      bodies[idx].innerHTML = "<div class='pc-empty'>暂无进程数据</div>";
+      body.innerHTML = "<div class='pc-empty'>暂无进程数据</div>";
       return;
     }
     const rows = sortedProcs(idx).map(rowHtml).join("");
-    bodies[idx].innerHTML =
+    body.innerHTML =
       `<table class="pc-table" data-idx="${idx}"><thead>${headerHtml(idx)}</thead><tbody>${rows}</tbody></table>`;
   }
 
@@ -79,8 +80,8 @@
       procsCache[idx] = data.procs || [];
     } catch (e) {
       procsCache[idx] = [];
-      titles[idx].innerHTML = (deviceId) + " <span class='muted'>（获取失败）</span>";
-      bodies[idx].innerHTML = "<div class='pc-empty'>获取进程失败: " + esc(e.message) + "</div>";
+      deviceCache[idx].titleEl.innerHTML = (deviceId) + " <span class='muted'>（获取失败）</span>";
+      deviceCache[idx].bodyEl.innerHTML = "<div class='pc-empty'>获取进程失败: " + esc(e.message) + "</div>";
     }
   }
 
@@ -95,20 +96,39 @@
       return;
     }
     const ids = Object.keys(overview.devices || {});
-    // 先并行拉取两机全量进程
-    await Promise.all([0, 1].map((i) => loadProcesses(i, ids[i])));
-    for (let i = 0; i < 2; i++) {
-      deviceCache[i] = overview.devices[ids[i]];
-      renderCol(i, deviceCache[i]);
+    // 重建列：设备集合变化时（增多/减少）重建列容器
+    if (JSON.stringify(ids) !== JSON.stringify(idxs)) {
+      colsEl.textContent = "";
+      idxs.length = 0; sortState.length = 0; procsCache.length = 0; deviceCache.length = 0;
+      ids.forEach((id, i) => {
+        idxs.push(id);
+        sortState.push({ key: null, dir: 1 });
+        procsCache.push([]);
+        const col = document.createElement("div");
+        col.className = "pc-col";
+        col.innerHTML = `<h2 id="title${i}">加载中…</h2><div id="body${i}" class="pc-empty">获取数据中…</div>`;
+        colsEl.appendChild(col);
+        deviceCache.push({
+          titleEl: col.querySelector(`#title${i}`),
+          bodyEl: col.querySelector(`#body${i}`),
+        });
+      });
     }
+    // 全部设备并行拉取进程
+    await Promise.all(ids.map((id, i) => loadProcesses(i, id)));
+    ids.forEach((id, i) => {
+      deviceCache[i].device = overview.devices[id];
+      renderCol(i, overview.devices[id]);
+    });
     lastUpdate.textContent = "更新于 " + new Date().toLocaleTimeString();
   }
 
-  // 表头点击排序（事件委托）：从 table 的 data-idx 取列索引
-  document.getElementById("cols").addEventListener("click", (e) => {
+  // 表头点击排序（事件委托）
+  colsEl.addEventListener("click", (e) => {
     const th = e.target.closest("th.sortable");
     if (!th) return;
     const table = th.closest("table");
+    if (!table) return;
     const idx = parseInt((table && table.dataset.idx) || "0", 10);
     const colKey = th.dataset.col;
     const s = sortState[idx];
@@ -118,8 +138,8 @@
       s.key = colKey;
       s.dir = 1;                       // 默认降序（大→小）
     }
-    if (deviceCache[idx] && deviceCache[idx].name) {
-      renderCol(idx, deviceCache[idx]);
+    if (deviceCache[idx] && deviceCache[idx].device && deviceCache[idx].device.name) {
+      renderCol(idx, deviceCache[idx].device);
     }
   });
 

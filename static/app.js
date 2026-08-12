@@ -142,11 +142,11 @@ function deviceCard(d) {
     card.appendChild(grid);
   }
 
-  // 进程查看按钮（新窗口并排显示双机进程）
+  // 进程查看按钮（新窗口查看各设备运行进程）
   const procsBtn = document.createElement("button");
   procsBtn.className = "btn procs-btn";
   procsBtn.textContent = "🔍 进程";
-  procsBtn.title = "在新窗口并排查看 " + d.name + " 与另一台设备的运行进程";
+  procsBtn.title = "在新窗口查看各设备 " + d.name + " 的运行进程";
   procsBtn.addEventListener("click", () => {
     window.open("/processes.html", "_blank", "noopener,width=1400,height=900");
   });
@@ -334,10 +334,10 @@ function lineSeries(name, points, color, unit, dash) {
   };
 }
 
-/* 合并多条序列：按 6s 时间窗口聚合求和，适应双机采样时间戳不同步。
+/* 合并多条序列：按 6s 时间窗口聚合求和，适应各设备采样时间戳不同步。
  * 每个 6s 桶内所有样本求和，返回 [[桶中点ts, sum], ...] 升序。 */
 function mergeSum(...seriesLists) {
-  const windowSec = 6;   // 与采集间隔 5s 匹配，容纳双机不同步
+  const windowSec = 6;   // 与采集间隔 5s 匹配，容纳采样不同步
   const map = new Map();
   seriesLists.forEach((list) => {
     (list || []).forEach(([ts, v]) => {
@@ -354,26 +354,28 @@ function mergeSum(...seriesLists) {
 async function refreshCharts() {
   const ids = deviceOrder;
   if (ids.length === 0) return;
-  const a = ids[0], b = ids[1];
 
-  const cpu = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/cpu_pct`)));
-  ensureChart("chart-cpu").setOption(timeOption([
-    lineSeries(deviceName(a), cpu[0].points, "#4f9cf9"),
-    lineSeries(deviceName(b), cpu[1].points, "#3ecf7a"),
-  ], "%"));
+  // 每台设备一种颜色，超出循环复用
+  const COLORS = ["#4f9cf9", "#3ecf7a", "#f0a33c", "#e5534b", "#b48ce8", "#e87c4f"];
+  const colorOf = (i) => COLORS[i % COLORS.length];
 
-  const gpu = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/gpu_util`)));
-  ensureChart("chart-gpu").setOption(timeOption([
-    lineSeries(deviceName(a), gpu[0].points, "#4f9cf9"),
-    lineSeries(deviceName(b), gpu[1].points, "#3ecf7a"),
-  ], "%"));
+  // CPU / GPU / 内存：每台设备一条线
+  const cpuPts = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/cpu_pct`)));
+  ensureChart("chart-cpu").setOption(timeOption(
+    ids.map((id, i) => lineSeries(deviceName(id), cpuPts[i].points, colorOf(i))), "%"));
 
-  // 设备温度：CPU/GPU 合并为一张图，置于图表区末尾；
-  // 每台设备一种颜色，CPU 实线 / GPU 虚线
-  const TEMP_COLORS = ["#4f9cf9", "#3ecf7a", "#f0a33c", "#e5534b"];
+  const gpuPts = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/gpu_util`)));
+  ensureChart("chart-gpu").setOption(timeOption(
+    ids.map((id, i) => lineSeries(deviceName(id), gpuPts[i].points, colorOf(i))), "%"));
+
+  const memPts = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/mem_pct`)));
+  ensureChart("chart-mem").setOption(timeOption(
+    ids.map((id, i) => lineSeries(deviceName(id), memPts[i].points, colorOf(i))), "%"));
+
+  // 设备温度：每台设备一种颜色，CPU 实线 / GPU 虚线
   const tempSeries = [];
   for (let i = 0; i < ids.length; i++) {
-    const color = TEMP_COLORS[i % TEMP_COLORS.length];
+    const color = colorOf(i);
     const [cpuT, gpuT] = await Promise.all([
       fetchJson(`/api/history/${ids[i]}/cpu_temp`),
       fetchJson(`/api/history/${ids[i]}/gpu_temp`),
@@ -383,54 +385,49 @@ async function refreshCharts() {
   }
   ensureChart("chart-temp").setOption(timeOption(tempSeries, "°C"));
 
-  const mem = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/mem_pct`)));
-  ensureChart("chart-mem").setOption(timeOption([
-    lineSeries(deviceName(a), mem[0].points, "#4f9cf9"),
-    lineSeries(deviceName(b), mem[1].points, "#3ecf7a"),
-  ], "%"));
-
-  // fabric 网络吞吐：双机合计（RX/TX 各取 spark01+spark02 之和），单位自动 KB/MB/s
-  const [[rxA], [txA], [rxB], [txB]] = await Promise.all([
-    fetchJson(`/api/history/${a}/net_rx_enp1s0f0np0`),
-    fetchJson(`/api/history/${a}/net_tx_enp1s0f0np0`),
-    fetchJson(`/api/history/${b}/net_rx_enp1s0f0np0`),
-    fetchJson(`/api/history/${b}/net_tx_enp1s0f0np0`),
-  ]).then((rs) => rs.map((r) => [r.points]));
-  const rxTotal = mergeSum(rxA, rxB);
-  const txTotal = mergeSum(txA, txB);
+  // 网络接口：优先从设备实时数据推断网卡名，避免硬编码新设备取不到
+  const netRx = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/net_rx_${netIface(id)}`)));
+  const netTx = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/net_tx_${netIface(id)}`)));
+  const rxTotal = mergeSum(...netRx.map((r) => r.points));
+  const txTotal = mergeSum(...netTx.map((r) => r.points));
   ensureChart("chart-net").setOption(timeOption([
     lineSeries("RX 合计(↓)", rxTotal, "#3ecf7a"),
     lineSeries("TX 合计(↑)", txTotal, "#e5534b"),
   ], "B/s"));
 
-  const running = await fetchJson(`/api/history/${a}/vllm_running`);
-  const waiting = await fetchJson(`/api/history/${a}/vllm_waiting`);
+  // vLLM 请求数：取 head 设备的 vllm_running/waiting（不再硬编码 ids[0]）
+  const headId = vllmHeadId() || ids[0];
+  const running = await fetchJson(`/api/history/${headId}/vllm_running`);
+  const waiting = await fetchJson(`/api/history/${headId}/vllm_waiting`);
   ensureChart("chart-req").setOption(timeOption([
     lineSeries("运行中", running.points, "#4f9cf9"),
     lineSeries("等待中", waiting.points, "#f0a33c"),
   ], ""));
 
-  // 有线 & WiFi 网络流量（双机独立画线）：每台设备的有线/WiFi 各画一条
-  // 总流量（RX+TX 经 mergeSum 合并），风格与 fabric 图一致
-  const WIRED = "enp1s0f0np0", WIFI = "wlP9s9";
-  const [[wrxA], [wtxA], [wrxB], [wtxB]] = await Promise.all([
-    fetchJson(`/api/history/${a}/net_rx_${WIRED}`),
-    fetchJson(`/api/history/${a}/net_tx_${WIRED}`),
-    fetchJson(`/api/history/${b}/net_rx_${WIRED}`),
-    fetchJson(`/api/history/${b}/net_tx_${WIRED}`),
-  ]).then((rs) => rs.map((r) => [r.points]));
-  const [[firxA], [fitxA], [firxB], [fitxB]] = await Promise.all([
-    fetchJson(`/api/history/${a}/net_rx_${WIFI}`),
-    fetchJson(`/api/history/${a}/net_tx_${WIFI}`),
-    fetchJson(`/api/history/${b}/net_rx_${WIFI}`),
-    fetchJson(`/api/history/${b}/net_tx_${WIFI}`),
-  ]).then((rs) => rs.map((r) => [r.points]));
-  ensureChart("chart-netall").setOption(timeOption([
-    lineSeries(`${deviceName(a)} 有线`, mergeSum(wrxA, wtxA), "#4f9cf9"),
-    lineSeries(`${deviceName(b)} 有线`, mergeSum(wrxB, wtxB), "#3ecf7a"),
-    lineSeries(`${deviceName(a)} WiFi`, mergeSum(firxA, fitxA), "#f0a33c"),
-    lineSeries(`${deviceName(b)} WiFi`, mergeSum(firxB, fitxB), "#e5534b"),
-  ], "B/s"));
+  // 有线 & WiFi 网络流量（每台设备独立画线）：从各设备实时数据推断接口名
+  const perDevNet = await Promise.all(ids.map(async (id) => {
+    const ifaces = deviceIfaces(devById[id]);   // {wired, wifi}
+    const prev = await Promise.all([
+      fetchJson(`/api/history/${id}/net_rx_${ifaces.wired}`),
+      fetchJson(`/api/history/${id}/net_tx_${ifaces.wired}`),
+    ]);
+    const wf = ifaces.wifi ? await Promise.all([
+      fetchJson(`/api/history/${id}/net_rx_${ifaces.wifi}`),
+      fetchJson(`/api/history/${id}/net_tx_${ifaces.wifi}`),
+    ]) : [{ points: [] }, { points: [] }];
+    return { ifaces, prev, wf };
+  }));
+  const netallSeries = [];
+  perDevNet.forEach((p, i) => {
+    const c = colorOf(i);
+    netallSeries.push(lineSeries(`${deviceName(ids[i])} 有线`,
+      mergeSum(p.prev[0].points, p.prev[1].points), c));
+    if (p.ifaces.wifi) {
+      netallSeries.push(lineSeries(`${deviceName(ids[i])} WiFi`,
+        mergeSum(p.wf[0].points, p.wf[1].points), c));
+    }
+  });
+  ensureChart("chart-netall").setOption(timeOption(netallSeries, "B/s"));
 }
 
 /* ---------- 数据获取 ---------- */
@@ -459,6 +456,40 @@ async function poll() {
   }
 }
 
+/* 设备元数据缓存：最新一轮 overview 的设备明细与各设备网卡名（动态推断） */
+let devById = {};        // id -> overview 的 device 对象
+let devIfaceMap = {};    // id -> { wired, wifi }，实时数据推断
+
+/* 从实时设备数据推断有线/无线网卡名：
+   网卡指标可能因设备型号不同而异，优先按 200GbE fabric（enp1s0f0np0）判断有线，
+   其余取非回环首个 ipv4 网卡为 WiFi/第二网卡；无法判断时回退默认命名。 */
+function inferIfaces(d) {
+  const netRate = (d && d.data && d.data.net_rate) || {};
+  const keys = Object.keys(netRate);
+  if (!keys.length) return { wired: "enp1s0f0np0", wifi: null };
+  const wired = keys.find((k) => /enp1s0f0np0/.test(k))
+    || keys.find((k) => /^en/.test(k));
+  let wifi = null;
+  for (const k of keys) {
+    if (k !== wired && !/^lo/.test(k)) { wifi = k; break; }
+  }
+  return { wired: wired || "enp1s0f0np0", wifi };
+}
+function deviceIfaces(id) { return devIfaceMap[id] || { wired: "enp1s0f0np0", wifi: null }; }
+
+/* 网络图表用的统一有线接口名：取第一台设备的推断结果 */
+function netIface(id) {
+  const f = deviceIfaces(id);
+  return f.wired || "enp1s0f0np0";
+}
+
+/* 当前 head 设备 id：来源于实时设备 role 或配置 */
+function vllmHeadId() {
+  const role0 = Object.values(devById).find((d) => d.role === "head");
+  if (role0) return role0.id;
+  return (window.__cfg && window.__cfg.vllm && window.__cfg.vllm.head_device) || null;
+}
+
 function deviceName(id) {
   const d = window.__cfg?.devices?.find((x) => x.id === id);
   return d ? d.name : id;
@@ -469,6 +500,8 @@ function renderDevices(devices) {
   const grid = document.createElement("div");
   grid.className = "device-grid";
   deviceOrder = Object.keys(devices);
+  devById = devices;
+  Object.values(devices).forEach((d) => { devIfaceMap[d.id] = inferIfaces(d); });
   deviceOrder.forEach((id) => grid.appendChild(deviceCard(devices[id])));
   wrap.textContent = "";
   wrap.appendChild(grid);
@@ -547,26 +580,30 @@ function bindActions(cfg) {
     btn.addEventListener("click", () => {
       const action = btn.dataset.vllm;
       const map = {
-        start: ["启动 vLLM", "将启动双机 vLLM 服务。冷启动约 8-10 分钟（权重加载 + JIT），期间服务不可用。确认执行？"],
-        restart: ["重启 vLLM", "将重启双机 vLLM 服务，服务会中断约 8-10 分钟。确认执行？"],
-        stop: ["停止 vLLM", "将停止双机 vLLM 服务（先 worker 后 head）。确认执行？"],
+        start: ["启动 vLLM", "将启动 vLLM 服务。冷启动约 8-10 分钟（权重加载 + JIT），期间服务不可用。确认执行？"],
+        restart: ["重启 vLLM", "将重启 vLLM 服务，服务会中断约 8-10 分钟。确认执行？"],
+        stop: ["停止 vLLM", "将停止 vLLM 服务（先 worker 后 head）。确认执行？"],
       };
       askConfirm(map[action][0], map[action][1],
         () => postAction("/api/vllm/" + action, "vLLM " + map[action][0] + " 已触发"));
     });
   });
 
-  // 一键关机/一键重启：先停 vLLM → 关/重启 02 → 01（后端 all 路径按 worker→head 顺序 + 先停 vLLM）
+  // 一键关机/一键重启：先停 vLLM → 依次关闭/重启各设备（后端 all 路径按 worker→head 顺序 + 先停 vLLM）
+  const orderText = deviceOrder
+    .map((id) => devById[id] && devById[id].name ? devById[id].name : id)
+    .join(" → ");
+  const allOrderLabel = "先停 vLLM → " + orderText;
   $("btn-shutdown-all").addEventListener("click", () =>
     askConfirm("一键关机",
-      "将依次执行：① 停止 vLLM 服务 → ② 关闭 fq-spark-02 → ③ 关闭 fq-spark-01。" +
+      "将依次执行：① 停止 vLLM 服务 → ② " + orderText + " 依次关机。" +
       "关机后需人工到现场开机才能恢复。确认执行？",
-      () => postAction("/api/device/all/shutdown", "一键关机任务已触发（先停 vLLM → 关 02 → 关 01）")));
+      () => postAction("/api/device/all/shutdown", "一键关机任务已触发（" + allOrderLabel + "）")));
   $("btn-reboot-all").addEventListener("click", () =>
     askConfirm("一键重启",
-      "将依次执行：① 停止 vLLM 服务 → ② 重启 fq-spark-02 → ③ 重启 fq-spark-01。" +
+      "将依次执行：① 停止 vLLM 服务 → ② " + orderText + " 依次重启。" +
       "重启后 systemd 自启会自动恢复 vLLM（约 8-10 分钟）。确认执行？",
-      () => postAction("/api/device/all/reboot", "一键重启任务已触发（先停 vLLM → 重启 02 → 重启 01）")));
+      () => postAction("/api/device/all/reboot", "一键重启任务已触发（" + allOrderLabel + "）")));
   $("btn-reset-stats").addEventListener("click", () =>
     askConfirm("重置统计数据",
       "将清空自最近的 token 统计，平均生成速率与累计生成量将从 0 重新开始统计。确认执行？",
