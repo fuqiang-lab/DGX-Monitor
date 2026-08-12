@@ -12,7 +12,7 @@
 | vLLM 控制 | 启动/重启/停止（head 机 `systemctl dspark-vllm.service`，冷启动约 8-10 分钟，后台任务显示进度） |
 | 配置 | 内置配置页 `/settings`：运行时编辑主机地址/SSH 用户名密码/vLLM 等，保存后**热应用**（免重启） |
 
-![屏幕截图_12-8-2026_10837_localhost.jpeg](https://raw.atomgit.com/user-images/assets/10574709/ccaee749-ea99-411b-9288-6ebef623fc19/屏幕截图_12-8-2026_10837_localhost.jpeg '屏幕截图_12-8-2026_10837_localhost.jpeg')
+![系统截图](系统截图.jpeg)
 
 ## 快速开始
 
