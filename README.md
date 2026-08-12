@@ -1,14 +1,14 @@
-# DGX Spark 双机监控仪表盘 (dgx-monitor)
+# DGX Spark 集群监控仪表盘 (dgx-monitor)
 
-用于监控 2× DGX Spark（FQ-Spark-Cluster）上的系统资源与 DeepSeek vLLM 服务，并支持远程控制（设备重启/关机、vLLM 启停）。运行于 Windows 管理机，通过SSH（paramiko 密码/密钥，兼容 NVIDIA Sync 免密回退）采集与控制。
+用于监控 DGX Spark Cluster 上的系统资源与 DeepSeek vLLM 服务，并支持远程控制（设备重启/关机、vLLM 启停）。运行于 Windows 管理机，通过 SSH（paramiko 密码/密钥，兼容 NVIDIA Sync 免密回退）采集与控制。**支持任意数量的设备**（2 台及以上均可，添加/删除无需改代码）。
 
 ## 功能
 
 | 类别 | 内容 |
 |---|---|
-| 设备监控 | CPU/内存、GPU（温度/利用率/功耗/显存）、磁盘、网络速率（fabric 200GbE + WiFi）、硬件温度卡（CPU/GPU/SSD/网卡/WiFi，超阈值标红）、全量进程并排页（支持按 CPU/MEM 排序） |
+| 设备监控 | CPU/内存、GPU（温度/利用率/功耗/显存）、磁盘、网络速率（fabric 200GbE + WiFi）、硬件温度卡（CPU/GPU/SSD/网卡/WiFi，超阈值标红）、全量进程页（按设备动态分列，支持按 CPU/MEM 排序） |
 | vLLM 监控 | `/health` 状态、版本、运行/等待请求数、prompt/generation tokens 与速率、TTFT/E2E 延迟、容器状态、实时日志 |
-| 设备控制 | 一键关机/一键重启（先停 vLLM → 02 → 01）、各设备单独重启/关机（需设备端电源免密 sudo） |
+| 设备控制 | 一键关机/一键重启（先停 vLLM → 按 worker→head 顺序）、各设备单独重启/关机（需设备端电源免密 sudo） |
 | vLLM 控制 | 启动/重启/停止（head 机 `systemctl dspark-vllm.service`，冷启动约 8-10 分钟，后台任务显示进度） |
 | 配置 | 内置配置页 `/settings`：运行时编辑主机地址/SSH 用户名密码/vLLM 等，保存后**热应用**（免重启） |
 
@@ -50,7 +50,7 @@ python app.py --host 0.0.0.0   # 允许局域网访问（可选）
 | `auth.token` | **API 认证令牌（可选但强烈建议）**。配置后所有 `/api/*` 需携带 `Authorization: Bearer <token>`；不配置则保持开放（仅建议本机/可信网络使用） |
 | `ssh` | SSH 连接超时、批量模式、命令超时 |
 | `collect_interval` / `history_points` | 采集间隔（秒）/ 历史点数 |
-| `devices[i]` | 每台设备：`id`/`name`/`role`(head/worker)/`host`(IP)/`port`/`user`/`password`（留空=密钥免密）/`alias`(免密回退别名) |
+| `devices[i]` | 每台设备（**可配置任意数量**）：`id`/`name`/`role`(head/worker)/`host`(IP)/`port`/`user`/`password`（留空=密钥免密）/`alias`(免密回退别名) |
 | `vllm.api_base` | vLLM API 地址（head 机局域网 IP） |
 | `vllm.api_key` | API Key（/v1/* 鉴权，健康检查免鉴权） |
 | `vllm.service` | systemd 服务名（必须带 `.service` 后缀，sudoers 精确匹配） |
@@ -77,22 +77,23 @@ python app.py --host 0.0.0.0   # 允许局域网访问（可选）
 ## 权限要求
 
 1. **SSH 连接**：配 `host`+`password` 即可（paramiko）；或用 SSH 密钥/系统别名。
-2. **vLLM 控制**：head 机配置 `/etc/sudoers.d/fuqiang-vllm`
+2. **vLLM 控制**：head 机配置 `/etc/sudoers.d/vllm`
    （`systemctl start/stop/status/restart dspark-vllm.service` 免密）。
-3. **设备电源控制**：两机配置 `/etc/sudoers.d/dgx-power`
+3. **设备电源控制**：各设备配置 `/etc/sudoers.d/dgx-power`
    （`systemctl reboot/poweroff` 免密）。未配置时面板按钮禁用并提示。
 
    ```bash
-   # 两机各执行一次（需 sudo 密码）：
+   # 各设备各执行一次（需 sudo 密码）：
    ssh DGX-Spark01 'bash -s' < scripts/setup-dgx-power.sh
    ssh DGX-Spark02 'bash -s' < scripts/setup-dgx-power.sh
+   #（按实际设备数量/别名逐台执行）
    ```
 
 ## 控制操作说明
 
 - 所有控制操作（重启/关机/停 vLLM）都会**真实执行**，前端有二次确认。
 - 页面最下方「🎛 设备控制」卡（默认折叠，点击展开）集中控制：
-  - **一键关机** / **一键重启**：先停止 vLLM → 再按 `fq-spark-02` → `fq-spark-01` 顺序
+  - **一键关机** / **一键重启**：先停止 vLLM → 再按 worker → head 顺序执行各设备
   - **🧠 vLLM 服务控制**：启动 / 重启 / 停止（head 机 systemd）
   - **各设备单独**重启 / 关机（带在线徽标与未授权禁用提示）
 - 设备重启/关机：自动先停 vLLM 再按 worker→head 顺序；重启后 systemd 自启恢复 vLLM。
@@ -106,7 +107,7 @@ python app.py --host 0.0.0.0   # 允许局域网访问（可选）
 - 任务状态为「进行中 / 完成 / 失败」，最多保留最近 50 条（前端展示前 12 条）。
 - 任务记录仅存于内存：进程重启（`dgx-monitor.sh restart`）后历史清空；
   设置页保存配置（热应用）不会清空。
-- 设备卡片「🔍 进程」按钮：新窗口并排查看双机全部进程，点 CPU%/MEM% 表头排序。
+- 设备卡片「🔍 进程」按钮：新窗口按设备动态分列查看各设备全部进程，点 CPU%/MEM% 表头排序。
 
 ## 测试
 
