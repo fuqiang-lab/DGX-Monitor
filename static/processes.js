@@ -73,7 +73,7 @@
 
   async function loadProcesses(idx, deviceId) {
     try {
-      const r = await fetch(`/api/processes/${deviceId}`, { cache: "no-store" });
+      const r = await apiFetch(`/api/processes/${deviceId}`);
       if (!r.ok) throw new Error("HTTP " + r.status);
       const data = await r.json();
       procsCache[idx] = data.procs || [];
@@ -87,7 +87,7 @@
   async function poll() {
     let overview;
     try {
-      const r = await fetch("/api/overview", { cache: "no-store" });
+      const r = await apiFetch("/api/overview");
       if (!r.ok) throw new Error("HTTP " + r.status);
       overview = await r.json();
     } catch (e) {

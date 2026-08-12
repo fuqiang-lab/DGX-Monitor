@@ -76,9 +76,9 @@ def test_token_stats_avg_and_reset(monkeypatch, flask_app):
     assert v["gen_total"] == 100.0
     assert abs(v["gen_avg_tps"] - 10.0) < 1e-6
 
-    # 重置统计：清空累计与平均，重建基线
+    # 重置统计：清空累计与平均，重建基线（前端以 JSON POST 调用）
     client = flask_app.test_client()
-    r = client.post("/api/stats/reset")
+    r = client.post("/api/stats/reset", json={})
     assert r.status_code == 200
     assert r.get_json()["ok"] is True
     v = rt.state["vllm"]
@@ -96,11 +96,15 @@ def test_token_stats_avg_and_reset(monkeypatch, flask_app):
 
 
 def test_api_stats_reset_accepts_plain_post(flask_app):
-    """前端 postAction 用无 body 的 POST 调用，需返回 200（而非 405）。"""
+    """前端 postAction 以 JSON body 调用，需返回 200（而非 405/415）。"""
     client = flask_app.test_client()
-    r = client.post("/api/stats/reset")
+    r = client.post("/api/stats/reset", json={})
     assert r.status_code == 200
     assert r.get_json()["ok"] is True
+    # 非 JSON content-type（如 form 编码）必须被拒绝，阻断 CSRF
+    r2 = client.post("/api/stats/reset", data="x=1",
+                     content_type="application/x-www-form-urlencoded")
+    assert r2.status_code == 415
 
 
 def test_token_stats_vllm_gone_keeps_avg_none(monkeypatch, flask_app):

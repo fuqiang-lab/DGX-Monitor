@@ -3,6 +3,9 @@
     "host": "127.0.0.1",
     "port": 5000
   },
+  "auth": {
+    "token": "change-me-to-a-long-random-string"
+  },
   "ssh": {
     "connect_timeout": 8,
     "batch_mode": true,

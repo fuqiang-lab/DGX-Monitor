@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import threading
 import time
 from pathlib import Path
@@ -34,6 +35,74 @@ def load_config(path: str | None = None) -> dict:
     cfg_path = Path(path or os.environ.get("DGX_MONITOR_CONFIG", DEFAULT_CONFIG))
     with open(cfg_path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def _auth_token(cfg: dict | None) -> str:
+    """读取 auth.token（可选认证令牌）；未配置时返回空串（兼容模式）。"""
+    return (cfg or {}).get("auth", {}).get("token", "") or ""
+
+
+def _public_config(cfg: dict) -> dict:
+    """配置脱敏视图（白名单）：仅返回页面所需字段，敏感字段一律不带。"""
+    device_keys = ("id", "name", "role", "host", "port", "user", "alias", "mgmt_ip")
+    devices = []
+    for d in cfg.get("devices", []):
+        dd = {k: d.get(k) for k in device_keys}
+        dd["_has_password"] = bool(d.get("password"))
+        dd["_has_key_file"] = bool(d.get("key_file"))
+        devices.append(dd)
+    vllm_keys = ("api_base", "model", "service", "head_device", "container_name")
+    vllm = cfg.get("vllm") or {}
+    vllm_view = {k: vllm.get(k) for k in vllm_keys}
+    vllm_view["_has_api_key"] = bool(vllm.get("api_key"))
+    ssh_keys = ("connect_timeout", "command_timeout", "batch_mode")
+    ssh = cfg.get("ssh") or {}
+    return {
+        "listen": cfg.get("listen", {"host": "127.0.0.1", "port": 5000}),
+        "auth": {"token_configured": bool(_auth_token(cfg))},
+        "ssh": {k: ssh.get(k) for k in ssh_keys},
+        "collect_interval": cfg.get("collect_interval", 5),
+        "history_points": cfg.get("history_points", 600),
+        "devices": devices,
+        "vllm": vllm_view,
+    }
+
+
+def _strip_derived(cfg: dict) -> None:
+    """剥除 GET 视图回传的派生字段（_has_* / token_configured），避免落盘。"""
+    for d in cfg.get("devices", []):
+        for k in [k for k in d if k.startswith("_")]:
+            del d[k]
+    vllm = cfg.get("vllm")
+    if isinstance(vllm, dict):
+        for k in [k for k in vllm if k.startswith("_")]:
+            del vllm[k]
+    auth = cfg.get("auth")
+    if isinstance(auth, dict) and "token_configured" in auth:
+        del auth["token_configured"]
+
+
+def _keep_secrets(old_cfg: dict, new_cfg: dict) -> None:
+    """前端留空的敏感字段回填为旧值（密码/key_file/api_key/auth.token），就地修改 new_cfg。"""
+    old_by_id = {d.get("id"): d for d in old_cfg.get("devices", [])}
+    for d in new_cfg.get("devices", []):
+        old = old_by_id.get(d.get("id"))
+        if not old:
+            continue
+        if not d.get("password") and old.get("password"):
+            d["password"] = old["password"]
+        if not d.get("key_file") and old.get("key_file"):
+            d["key_file"] = old["key_file"]
+    nv = new_cfg.get("vllm")
+    ov = old_cfg.get("vllm")
+    if isinstance(nv, dict) and isinstance(ov, dict) and not nv.get("api_key") and ov.get("api_key"):
+        nv["api_key"] = ov["api_key"]
+    # auth.token 不在设置页表单内：未提交新 token 时保留旧值，避免被清空
+    if not _auth_token(new_cfg) and _auth_token(old_cfg):
+        new_cfg["auth"] = old_cfg.get("auth", {})
+    # listen 由 config.json/启动参数管理，设置页无此字段：始终保留旧值
+    if old_cfg.get("listen"):
+        new_cfg["listen"] = old_cfg["listen"]
 
 
 def _tick() -> None:
@@ -177,6 +246,30 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
     set_runtime(rt)
     app = Flask(__name__, static_folder="static", static_url_path="")
 
+    @app.before_request
+    def _check_api_auth():
+        """配置了 auth.token 时，所有 /api/* 需带 Authorization: Bearer <token>。"""
+        if not request.path.startswith("/api/"):
+            return None
+        rt = get_runtime()
+        if rt is None:
+            return jsonify({"error": "服务未就绪"}), 503  # fail-closed
+        token = _auth_token(rt.cfg)
+        if not token:
+            return None  # 未配置 token：兼容模式放行
+        header = request.headers.get("Authorization", "")
+        if header.startswith("Bearer ") and secrets.compare_digest(header[7:], token):
+            return None
+        return jsonify({"error": "未认证：请输入 config.json 中 auth.token"}), 401
+
+    @app.before_request
+    def _reject_form_mutations():
+        """阻断 form 编码 CSRF：所有写操作必须为 application/json。"""
+        if request.method in ("POST", "PUT", "DELETE") and request.path.startswith("/api/"):
+            if not request.is_json:
+                return jsonify({"error": "控制请求必须以 application/json 提交"}), 415
+        return None
+
     if start_loop and not app.config.get("_collect_started"):
         threading.Thread(target=_collect_loop, daemon=True).start()
         app.config["_collect_started"] = True
@@ -195,16 +288,7 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
     def api_config():
         rt = get_runtime()
         cfg = rt.cfg if rt else load_config()
-        # 配置页可回显 password（明文存储、仅本机监听）
-        public = {
-            "listen": cfg.get("listen", {"host": "127.0.0.1", "port": 5000}),
-            "ssh": cfg.get("ssh", {}),
-            "collect_interval": cfg.get("collect_interval", 5),
-            "history_points": cfg.get("history_points", 600),
-            "devices": cfg.get("devices", []),
-            "vllm": cfg.get("vllm", {}),
-        }
-        return jsonify(public)
+        return jsonify(_public_config(cfg))
 
     @app.put("/api/config")
     def api_config_save():
@@ -213,6 +297,10 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         if err:
             return jsonify({"error": err}), 400
         rt = get_runtime()
+        # 留空敏感字段回填旧值（密码/API key/auth.token/listen），避免前端覆盖丢失
+        _keep_secrets(rt.cfg if rt else {}, new_cfg)
+        # 剥除 GET 视图回传的派生字段（_has_* 等），避免落盘
+        _strip_derived(new_cfg)
         path = rt.cfg_path if rt else None
         # 保存到配置文件
         cfg_path = Path(path) if path and path != "None" else DEFAULT_CONFIG

@@ -421,7 +421,7 @@ async function refreshCharts() {
 /* ---------- 数据获取 ---------- */
 async function fetchJson(url) {
   try {
-    const r = await fetch(url, { cache: "no-store" });
+    const r = await apiFetch(url);
     if (!r.ok) throw new Error("HTTP " + r.status);
     return await r.json();
   } catch (e) {
@@ -431,7 +431,7 @@ async function fetchJson(url) {
 
 async function poll() {
   try {
-    const r = await fetch("/api/overview", { cache: "no-store" });
+    const r = await apiFetch("/api/overview");
     if (!r.ok) throw new Error("HTTP " + r.status);
     const data = await r.json();
     $("refresh-time").textContent = "更新于 " + new Date().toLocaleTimeString();
@@ -508,7 +508,12 @@ function renderPowerControl(devices) {
 
 /* ---------- 控制 ---------- */
 async function postAction(url, okMsg) {
-  const r = await fetch(url, { method: "POST" });
+  // 控制类请求必须以 JSON 提交（后端拒绝 form 编码，阻断 CSRF）
+  const r = await apiFetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
   const data = await r.json().catch(() => ({}));
   if (r.ok) {
     const tid = data.task_id;
@@ -553,7 +558,7 @@ function bindActions(cfg) {
       () => postAction("/api/stats/reset", "统计数据已重置")));
   $("btn-logs").addEventListener("click", async () => {
     showModal("正在获取 vLLM 日志…", "请稍候");
-    const r = await fetch("/api/vllm/logs?lines=150", { cache: "no-store" });
+    const r = await apiFetch("/api/vllm/logs?lines=150");
     const data = await r.json().catch(() => ({}));
     if (r.ok) {
       showModal("vLLM 日志（head 机容器，最后 150 行）", data.logs || "(无日志)");

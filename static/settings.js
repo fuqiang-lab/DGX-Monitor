@@ -32,7 +32,7 @@
         <div class="fmt"><label>SSH 端口</label><input class="f-port" type="number" value="${d.port || 22}" min="1" max="65535"></div>
         <div class="fmt"><label>SSH 别名（密钥免密回退，可选）</label><input class="f-alias" value="${esc(d.alias || "")}" placeholder="DGX-Spark01"></div>
         <div class="fmt"><label>SSH 用户名</label><input class="f-user" value="${esc(d.user || "")}" placeholder="fuqiang"></div>
-        <div class="fmt"><label>SSH 密码（留空=用密钥免密）</label><input class="f-pass" type="password" value="${esc(d.password || "")}" placeholder="••••••"></div>
+        <div class="fmt"><label>SSH 密码（留空=用密钥免密/保持不变）</label><input class="f-pass" type="password" value="" placeholder="${d._has_password ? '已设置，留空保持不变' : '••••••'}"></div>
         <div class="fmt"><label>管理 IP（仅显示）</label><input class="f-mgmt" value="${esc(d.mgmt_ip || "")}" placeholder="192.168.0.86"></div>
       </div>
       <div class="actions"><button type="button" class="btn danger btn-del">✕ 删除主机</button></div>
@@ -90,7 +90,7 @@
     const payload = collect();
     showMsg("保存中…", true);
     try {
-      const r = await fetch("/api/config", {
+      const r = await apiFetch("/api/config", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -110,7 +110,7 @@
 
   async function load() {
     try {
-      const r = await fetch("/api/config", { cache: "no-store" });
+      const r = await apiFetch("/api/config");
       const cfg = await r.json();
       listEl.textContent = "";
       devices = cfg.devices || [];
@@ -118,7 +118,9 @@
 
       const v = cfg.vllm || {};
       document.getElementById("vllm_api_base").value = v.api_base || "";
-      document.getElementById("vllm_api_key").value = v.api_key || "";
+      document.getElementById("vllm_api_key").value = "";
+      document.getElementById("vllm_api_key").placeholder =
+        v._has_api_key ? "已设置，留空保持不变" : "";
       document.getElementById("vllm_model").value = v.model || "";
       document.getElementById("vllm_service").value = v.service || "";
       document.getElementById("vllm_head").value = v.head_device || "";
@@ -129,6 +131,9 @@
       const ssh = cfg.ssh || {};
       document.getElementById("ssh_connect_timeout").value = ssh.connect_timeout || 8;
       document.getElementById("ssh_command_timeout").value = ssh.command_timeout || 90;
+      if (cfg.auth && cfg.auth.token_configured) {
+        showMsg("🔐 已启用 API 认证（auth.token），页面请求自动附带令牌。", true);
+      }
     } catch (err) {
       showMsg("加载配置失败: " + err.message, false);
     }

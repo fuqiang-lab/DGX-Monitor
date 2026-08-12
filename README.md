@@ -47,6 +47,7 @@ python app.py --host 0.0.0.0   # 允许局域网访问（可选）
 | 键 | 说明 |
 |---|---|
 | `listen.host/port` | 监听地址与端口（`127.0.0.1` 仅本机；`0.0.0.0` 局域网访问） |
+| `auth.token` | **API 认证令牌（可选但强烈建议）**。配置后所有 `/api/*` 需携带 `Authorization: Bearer <token>`；不配置则保持开放（仅建议本机/可信网络使用） |
 | `ssh` | SSH 连接超时、批量模式、命令超时 |
 | `collect_interval` / `history_points` | 采集间隔（秒）/ 历史点数 |
 | `devices[i]` | 每台设备：`id`/`name`/`role`(head/worker)/`host`(IP)/`port`/`user`/`password`（留空=密钥免密）/`alias`(免密回退别名) |
@@ -61,6 +62,17 @@ python app.py --host 0.0.0.0   # 允许局域网访问（可选）
 
 > `config.json` 含敏感信息，已 `.gitignore` 排除**不入库**；仓库仅保留脱敏模板
 > `config.example.json`，克隆后 `cp config.example.json config.json` 填写。
+
+## 安全说明
+
+- **API 认证（可选）**：在 `config.json` 配置 `auth.token` 后，所有 `/api/*` 请求必须携带
+  `Authorization: Bearer <token>`。前端首次访问遇到 401 会提示输入令牌（存于
+  sessionStorage，关标签页即失效）。未配置 token 时保持兼容，仅建议本机使用。
+- **控制请求强制 JSON**：所有写操作（重启/关机/vLLM 启停/保存配置）必须以
+  `Content-Type: application/json` 提交；浏览器 form 编码提交会被拒绝（HTTP 415），
+  从根上阻断跨站请求伪造（CSRF）。
+- **凭据不回显**：`GET /api/config` 不回显 SSH 密码、`key_file` 路径与 vLLM API key，
+  仅返回「已配置」标志；设置页对应输入框留空 = 保持不变，填入新值才覆盖。
 
 ## 权限要求
 

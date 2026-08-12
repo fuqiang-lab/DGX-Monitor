@@ -58,9 +58,9 @@ def test_api_overview_shape(flask_app):
 
 def test_api_control_validation(flask_app):
     client = flask_app.test_client()
-    assert client.post("/api/vllm/bogus").status_code == 400
-    assert client.post("/api/device/spark01/bogus").status_code == 400
-    assert client.post("/api/device/nope/reboot").status_code == 409  # 未找到设备
+    assert client.post("/api/vllm/bogus", json={}).status_code == 400
+    assert client.post("/api/device/spark01/bogus", json={}).status_code == 400
+    assert client.post("/api/device/nope/reboot", json={}).status_code == 409  # 未找到设备
 
 
 def test_static_assets(flask_app):
@@ -104,9 +104,10 @@ def test_config_save_valid(flask_app, tmp_path):
     # 校验写盘 + 热应用
     rt = app_mod.get_runtime()
     assert rt.devices_cfg[0]["password"] == "secret"
-    # GET 应能回显新配置
+    # GET 不回显明文密码（白名单视图不返回 password 键），仅带已配置标志
     got = client.get("/api/config").get_json()
-    assert got["devices"][0]["password"] == "secret"
+    assert "password" not in got["devices"][0]
+    assert got["devices"][0]["_has_password"] is True
 
 
 def test_config_save_invalid(flask_app):
