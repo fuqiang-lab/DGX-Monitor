@@ -24,6 +24,7 @@
     <div class="metric"><label>等待请求</label><span id="vllm-waiting">-</span></div>
     <div class="metric"><label>Prompt tokens</label><span id="vllm-prompt">-</span></div>
     <div class="metric"><label>生成速率</label><span id="vllm-genrate">-</span></div>
+    <div class="metric"><label>平均生成速率</label><span id="vllm-genavg">-</span></div>
     <div class="metric"><label>TTFT 均值</label><span id="vllm-ttft">-</span></div>
     <div class="metric"><label>E2E 均值</label><span id="vllm-e2e">-</span></div>
   </div>
@@ -32,6 +33,7 @@
     <div class="metric wide"><label>版本</label><span id="vllm-version">-</span></div>
   </div>
   <div class="actions">
+    <button id="btn-reset-stats" class="btn" title="清空自重置以来的 token 统计，平均生成速率从 0 重新统计">🗑 重置统计数据</button>
     <button id="btn-logs" class="btn">📜 日志</button>
   </div>
 </section>

@@ -240,6 +240,10 @@ function renderVllm(v, cfg) {
   }
   prevTokens = m.generation_tokens_total;
   lastVllm = v;
+  // 平均生成速率（自最近一次重置以来的累计生成 / 耗时）
+  $("vllm-genavg").textContent =
+    (v.gen_avg_tps != null && !isNaN(v.gen_avg_tps))
+      ? fmtCount(v.gen_avg_tps) + " tok/s" : "-";
   $("vllm-ttft").textContent = m.ttft_avg != null ? m.ttft_avg + " s" : "-";
   $("vllm-e2e").textContent = m.e2e_avg != null ? m.e2e_avg + " s" : "-";
   if (v.error && !v.reachable) $("vllm-ttft").textContent = "⚠ " + v.error;
@@ -539,6 +543,10 @@ function bindActions(cfg) {
       "将依次执行：① 停止 vLLM 服务 → ② 重启 fq-spark-02 → ③ 重启 fq-spark-01。" +
       "重启后 systemd 自启会自动恢复 vLLM（约 8-10 分钟）。确认执行？",
       () => postAction("/api/device/all/reboot", "一键重启任务已触发（先停 vLLM → 重启 02 → 重启 01）")));
+  $("btn-reset-stats").addEventListener("click", () =>
+    askConfirm("重置统计数据",
+      "将清空自最近的 token 统计，平均生成速率与累计生成量将从 0 重新开始统计。确认执行？",
+      () => postAction("/api/stats/reset", "统计数据已重置")));
   $("btn-logs").addEventListener("click", async () => {
     showModal("正在获取 vLLM 日志…", "请稍候");
     const r = await fetch("/api/vllm/logs?lines=150", { cache: "no-store" });

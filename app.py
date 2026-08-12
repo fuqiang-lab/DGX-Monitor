@@ -90,6 +90,33 @@ def _tick() -> None:
         vstatus = {"reachable": False, "error": f"vLLM 状态采集异常: {exc}"}
     with _lock:
         state["vllm"] = vstatus
+        # token 统计：自最近一次重置以来的平均生成速率（tok/s）与累计生成量
+        m = vstatus.get("metrics", {})
+        gen_total = m.get("generation_tokens_total")
+        now_t = time.time()
+        ts = state.setdefault("token_stats", {})
+        if gen_total is not None:
+            if not ts.get("reset_ts") or ts.get("base_gen") is None:
+                # 首次采集、重置后或基线缺失：重建基线，尚无平均
+                ts["reset_ts"] = now_t
+                ts["base_gen"] = gen_total
+                gen_dn = None
+                gen_avg = None
+            else:
+                dt = now_t - ts["reset_ts"]
+                gen_dn = gen_total - ts["base_gen"]
+                if gen_dn < 0:
+                    # vLLM 重启致计数归零：重置基线重新统计
+                    ts["reset_ts"] = now_t
+                    ts["base_gen"] = gen_total
+                    gen_dn = None
+                    gen_avg = None
+                else:
+                    gen_avg = round(gen_dn / dt, 2) if dt > 0 else None
+        else:
+            gen_dn = gen_avg = None
+        vstatus["gen_total"] = gen_dn
+        vstatus["gen_avg_tps"] = gen_avg
     head_id = vllm_cfg.get("head_device")
     if head_id and vstatus.get("reachable"):
         m = vstatus.get("metrics", {})
@@ -239,6 +266,18 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
                 procs = fetch_all_processes(d, rt.ssh_cfg)
                 return jsonify({"device_id": device_id, "online": True, "procs": procs})
         return jsonify({"error": f"未找到设备: {device_id}"}), 404
+
+    @app.post("/api/stats/reset")
+    def api_stats_reset():
+        """重置 token 统计基线：平均生成速率与累计生成量从 0 重新开始。"""
+        rt = get_runtime()
+        gen = (rt.state.get("vllm", {}).get("metrics", {}) or {}).get("generation_tokens_total")
+        with _lock:
+            rt.state["token_stats"] = {"reset_ts": time.time(), "base_gen": gen}
+            v = rt.state.setdefault("vllm", {})
+            v["gen_total"] = None
+            v["gen_avg_tps"] = None
+        return jsonify({"ok": True, "message": "统计已重置"})
 
     # ---- 控制 API ----
     def _task_response(result) -> tuple:
