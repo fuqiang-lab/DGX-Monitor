@@ -40,7 +40,7 @@ header h1 { font-size: 20px; }
 /* vLLM 卡片 */
 .vllm-grid {
   display: grid;
-  grid-template-columns: 92px 92px repeat(4, 1fr);  /* 前两列=运行请求/等待请求(数字)，后四列自适应加宽 */
+  grid-template-columns: 92px 92px repeat(5, 1fr);  /* 前两列=运行请求/等待请求(数字)，后五列自适应加宽（含平均生成速率，共 7 项一行） */
   gap: 8px; margin-bottom: 12px;
 }
 @media (max-width: 900px) {
