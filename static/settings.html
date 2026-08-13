@@ -26,6 +26,9 @@ form .card { margin-bottom:14px; }
 }
 .device-block h3 { font-size:13.5px; margin-bottom:10px; }
 .device-block .form-grid { grid-template-columns:1fr 1fr 1fr; }
+.chart-options { display:flex; flex-wrap:wrap; gap:8px 18px; }
+.chart-options label { display:flex; align-items:center; gap:6px; font-size:13px; cursor:pointer; }
+.chart-options input { accent-color: var(--accent); width:15px; height:15px; }
 .group-title { font-size:14px; font-weght:600; margin:4px 0 10px; }
 .btn-save { font-size:15px; padding:10px 26px; }
 .st-msg { padding:8px 12px; border-radius:6px; margin-bottom:12px; display:none; }
@@ -62,6 +65,13 @@ form .card { margin-bottom:14px; }
     </div>
   </div>
 
+  <!-- 图表显示 -->
+  <div class="card">
+    <div class="group-title">📊 图表显示</div>
+    <p class="hint" style="margin:0 0 10px;">勾选要在仪表盘页面显示的图表，保存后立即生效。</p>
+    <div id="chart-options" class="chart-options"></div>
+  </div>
+
   <!-- 采集 -->
   <div class="card">
     <div class="group-title">⏱ 采集</div>
@@ -78,6 +88,7 @@ form .card { margin-bottom:14px; }
 </form>
 
 <script src="/auth.js"></script>
+<script src="/charts.js"></script>
 <script src="/settings.js"></script>
 </body>
 </html>

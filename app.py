@@ -43,6 +43,49 @@ def _auth_token(cfg: dict | None) -> str:
     return (cfg or {}).get("auth", {}).get("token", "") or ""
 
 
+# 仪表盘可显示图表清单（与 static/charts.js 顺序一致）。设置页可勾选子集，
+# 未配置（旧配置）时默认全部显示。
+DEFAULT_CHARTS = [
+    "cpu", "gpu", "mem", "disk", "gpupower",
+    "net", "netall", "req", "tokrate", "temp",
+]
+
+
+def _disk_metric(target) -> str | None:
+    """磁盘挂载点 → 持久化指标名：'/' → disk_pct_root，'/srv' → disk_pct_srv，
+    '/mnt/data' → disk_pct_mnt_data（/ 替换为 _，便于 URL 路由与查询）。"""
+    t = str(target or "").strip()
+    if not t.startswith("/"):
+        return None
+    suffix = t.strip("/").replace("/", "_")
+    return f"disk_pct_{suffix or 'root'}"
+
+
+def _append_disk(dst, device_id: str, disk: dict) -> None:
+    """把单个磁盘挂载点的使用率（pct 列，形如 '12%'）写入内存/持久化存储。"""
+    metric = _disk_metric(disk.get("target"))
+    if not metric:
+        return
+    try:
+        pct = float(str(disk.get("pct", "")).strip().rstrip("%"))
+    except (TypeError, ValueError):
+        return
+    dst.append(device_id, metric, pct)
+
+
+def _is_known_metric(metric: str) -> bool:
+    """历史查询/导出白名单：已知静态指标 + 动态前缀（net_*/disk_pct_*）。"""
+    return metric in KNOWN_METRICS or metric.startswith(("net_", "disk_pct_"))
+
+
+def _dashboard_charts(cfg: dict) -> list[str]:
+    """读取 dashboard.charts：显式数组（含空数组）原样返回；未配置时回退全量。"""
+    charts = (cfg.get("dashboard") or {}).get("charts")
+    if isinstance(charts, list):
+        return charts
+    return list(DEFAULT_CHARTS)
+
+
 def _public_config(cfg: dict) -> dict:
     """配置脱敏视图（白名单）：仅返回页面所需字段，敏感字段一律不带。"""
     device_keys = ("id", "name", "role", "host", "port", "user", "alias", "mgmt_ip")
@@ -65,6 +108,8 @@ def _public_config(cfg: dict) -> dict:
         "collect_interval": cfg.get("collect_interval", 5),
         "history_points": cfg.get("history_points", 600),
         "storage": cfg.get("storage", {"db_path": "data/metrics.db", "retention_days": 0}),
+        # 区分「未配置」（回退全量）与「显式空数组」（用户全部取消勾选）
+        "dashboard": {"charts": _dashboard_charts(cfg)},
         "devices": devices,
         "vllm": vllm_view,
     }
@@ -146,6 +191,7 @@ def _tick() -> None:
             store.append(did, "cpu_pct", cpu.get("pct"))
             store.append(did, "gpu_util", gpu.get("util"))
             store.append(did, "gpu_temp", gpu.get("temp"))
+            store.append(did, "gpu_power", gpu.get("power"))
             # CPU 温度取 ACPI 热区最大值（与设备卡片展示口径一致）
             acpitz = data.get("hardware", {}).get("temps", {}).get("acpitz") or []
             if acpitz:
@@ -155,11 +201,14 @@ def _tick() -> None:
             for iface, rates in data.get("net_rate", {}).items():
                 store.append(did, f"net_rx_{iface}", rates.get("rx_bps"))
                 store.append(did, f"net_tx_{iface}", rates.get("tx_bps"))
+            for disk in data.get("disk", []):
+                _append_disk(store, did, disk)
             # 持久化：全部指标落盘到 SQLite，供后期分析
             cpa = rt.persist
             cpa.append(did, "cpu_pct", cpu.get("pct"))
             cpa.append(did, "gpu_util", gpu.get("util"))
             cpa.append(did, "gpu_temp", gpu.get("temp"))
+            cpa.append(did, "gpu_power", gpu.get("power"))
             if acpitz:
                 cpa.append(did, "cpu_temp", max(acpitz))
             if mem.get("total"):
@@ -167,6 +216,8 @@ def _tick() -> None:
             for iface, rates in data.get("net_rate", {}).items():
                 cpa.append(did, f"net_rx_{iface}", rates.get("rx_bps"))
                 cpa.append(did, f"net_tx_{iface}", rates.get("tx_bps"))
+            for disk in data.get("disk", []):
+                _append_disk(cpa, did, disk)
     except Exception:  # noqa: BLE001 - 单轮采集异常不退出
         pass
 
@@ -202,15 +253,30 @@ def _tick() -> None:
                     gen_avg = round(gen_dn / dt, 2) if dt > 0 else None
         else:
             gen_dn = gen_avg = None
+        # 瞬时生成速率（tok/s）：相邻两次采样的计数差 / 时间差；vLLM 重启致
+        # 计数回退时跳过本样本（保持速率为 None），不污染曲线
+        prev_gen = ts.get("prev_gen")
+        prev_ts = ts.get("prev_ts")
+        gen_rate = None
+        if gen_total is not None and prev_gen is not None and prev_ts is not None:
+            dg = gen_total - prev_gen
+            ddt = now_t - prev_ts
+            if dg >= 0 and ddt > 0:
+                gen_rate = round(dg / ddt, 2)
+        ts["prev_gen"] = gen_total
+        ts["prev_ts"] = now_t
         vstatus["gen_total"] = gen_dn
         vstatus["gen_avg_tps"] = gen_avg
+        vstatus["gen_rate"] = gen_rate
     head_id = vllm_cfg.get("head_device")
     if head_id and vstatus.get("reachable"):
         m = vstatus.get("metrics", {})
         store.append(head_id, "vllm_running", m.get("running"))
         store.append(head_id, "vllm_waiting", m.get("waiting"))
+        store.append(head_id, "gen_rate", gen_rate)
         rt.persist.append(head_id, "vllm_running", m.get("running"))
         rt.persist.append(head_id, "vllm_waiting", m.get("waiting"))
+        rt.persist.append(head_id, "gen_rate", gen_rate)
 
     # 低频刷新电源权限（每 30s；首次立即检测）
     now_t = time.time()
@@ -396,7 +462,7 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         metric = request.args.get("metric", "")
         if not device_id or not metric:
             return jsonify({"error": "device_id 与 metric 必填"}), 400
-        if metric not in KNOWN_METRICS and not metric.startswith("net_"):
+        if not _is_known_metric(metric):
             return jsonify({"error": f"不受支持的指标: {metric}"}), 400
         start = request.args.get("start", type=int)
         end = request.args.get("end", type=int)
@@ -417,7 +483,7 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         if not devices or not metrics:
             return jsonify({"error": "device_id 与 metric 至少各一项"}), 400
         for m in metrics:
-            if m not in KNOWN_METRICS and not m.startswith("net_"):
+            if not _is_known_metric(m):
                 return jsonify({"error": f"不受支持的指标: {m}"}), 400
         start = request.args.get("start", type=int)
         end = request.args.get("end", type=int)
@@ -492,7 +558,12 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         rt = get_runtime()
         gen = (rt.state.get("vllm", {}).get("metrics", {}) or {}).get("generation_tokens_total")
         with _lock:
-            rt.state["token_stats"] = {"reset_ts": time.time(), "base_gen": gen}
+            prev = rt.state.get("token_stats", {})
+            rt.state["token_stats"] = {
+                "reset_ts": time.time(), "base_gen": gen,
+                # 保留瞬时速率采样基线：重置平均统计不影响速率曲线的连续性
+                "prev_gen": prev.get("prev_gen"), "prev_ts": prev.get("prev_ts"),
+            }
             v = rt.state.setdefault("vllm", {})
             v["gen_total"] = None
             v["gen_avg_tps"] = None

@@ -17,6 +17,9 @@
     "db_path": "data/metrics.db",
     "retention_days": 0
   },
+  "dashboard": {
+    "charts": ["cpu", "gpu", "mem", "disk", "gpupower", "net", "netall", "req", "tokrate", "temp"]
+  },
   "devices": [
     {
       "id": "node01",

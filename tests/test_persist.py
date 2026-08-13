@@ -199,3 +199,21 @@ def test_api_history_fallback_without_sqlite(flask_app):
     r = app.test_client().get("/api/history/spark01/gpu_util?window=100000")
     pts = r.get_json()["points"]
     assert any(p[1] == 77.0 for p in pts)
+
+
+def test_persist_query_allows_disk_prefix(flask_app):
+    """动态指标前缀 disk_pct_* 通过历史查询白名单并可导出。"""
+    app, tmp = flask_app
+    rt = app_mod.get_runtime()
+    rt.persist.append("spark01", "disk_pct_root", 42.0)
+    rt.persist.append("spark01", "disk_pct_srv", 87.0)
+    client = app.test_client()
+    q = client.get("/api/persist/query?device_id=spark01&metric=disk_pct_root")
+    assert q.status_code == 200
+    assert q.get_json()["points"][-1][1] == 42.0
+    csv_resp = client.get("/api/persist/export.csv?device_id=spark01&metric=disk_pct_srv")
+    assert csv_resp.status_code == 200
+    assert "disk_pct_srv" in csv_resp.get_data(as_text=True)
+    # 未知指标仍被拒绝
+    bad = client.get("/api/persist/query?device_id=spark01&metric=__x__")
+    assert bad.status_code == 400

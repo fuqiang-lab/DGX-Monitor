@@ -36,9 +36,10 @@ class MetricsStore:
 
 
 # 已知指标名（用于历史查询/导出页的白名单校验，避免任意 metric 注入查询）
+# 动态前缀指标由 app._is_known_metric 另行放行：net_*、disk_pct_*
 KNOWN_METRICS = {
-    "cpu_pct", "gpu_util", "gpu_temp", "cpu_temp", "mem_pct",
-    "vllm_running", "vllm_waiting",
+    "cpu_pct", "gpu_util", "gpu_temp", "gpu_power", "cpu_temp", "mem_pct",
+    "vllm_running", "vllm_waiting", "gen_rate",
 }
 
 

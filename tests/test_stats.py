@@ -7,12 +7,14 @@ import app as app_mod
 @pytest.fixture
 def flask_app(tmp_path):
     cfg = tmp_path / "config.json"
+    ret = tmp_path / "data" / "metrics.db"
     cfg.write_text("""
     {
       "listen": {"host": "127.0.0.1", "port": 5099},
       "ssh": {"connect_timeout": 3, "batch_mode": true, "command_timeout": 10},
       "collect_interval": 60,
       "history_points": 100,
+      "storage": {"db_path": "%s", "retention_days": 0},
       "devices": [
         { "id": "spark01", "alias": "DGX-Spark01", "name": "fq-spark-01", "role": "head",   "mgmt_ip": "192.168.0.86" },
         { "id": "spark02", "alias": "DGX-Spark02", "name": "fq-spark-02", "role": "worker", "mgmt_ip": "192.168.0.84" }
@@ -26,7 +28,7 @@ def flask_app(tmp_path):
         "container_name": "dspark-vllm-gx10-vllm-dspark-1"
       }
     }
-    """, encoding="utf-8")
+    """ % str(ret).replace("\\", "\\\\"), encoding="utf-8")
     app = app_mod.create_app(str(cfg), start_loop=False)
     app.config["TESTING"] = True
     yield app
@@ -165,3 +167,69 @@ def test_tick_stores_cpu_gpu_temp_history(monkeypatch, flask_app):
     assert gpu_pts and gpu_pts[-1][1] == 52.0
     # 无 acpitz 数据时不写入
     assert rt.store.series("spark02", "cpu_temp") == []
+
+
+def test_tick_stores_disk_and_gpu_power(monkeypatch, flask_app):
+    """硬盘使用率（/、/srv）与 GPU 功耗曲线数据源：同时落内存与 SQLite。"""
+    rt = app_mod.get_runtime()
+    clock = {"t": 1000.0}
+
+    def fake_collect():
+        return {
+            "online": True,
+            "cpu": {"pct": 10.0},
+            "gpu": {"temp": 52.0, "util": 5.0, "power": 41.5},
+            "mem": {"total": 1000, "used": 400},
+            "hardware": {"temps": {"acpitz": [61.0]}},
+            "disk": [
+                {"target": "/", "size": 1, "used": 1, "avail": 1, "pct": "42%"},
+                {"target": "/srv", "size": 1, "used": 1, "avail": 1, "pct": "87%"},
+            ],
+            "net_rate": {},
+        }
+
+    monkeypatch.setattr(rt.collectors["spark01"], "collect", fake_collect)
+    monkeypatch.setattr(rt.collectors["spark02"], "collect",
+                        lambda: {"online": True, "cpu": {}, "gpu": {},
+                                 "mem": {}, "hardware": {"temps": {}},
+                                 "disk": [], "net_rate": {}})
+    monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", lambda *a, **k: {
+        "reachable": False, "metrics": {}})
+    monkeypatch.setattr("dgx_monitor.collector.ssh.run",
+                        lambda *a, **k: type("R", (), {"ok": False, "stdout": "",
+                                                       "stderr": "x", "returncode": 1})())
+    monkeypatch.setattr(app_mod.time, "time", lambda: clock["t"])
+
+    app_mod._tick()
+
+    assert rt.store.series("spark01", "disk_pct_root")[-1][1] == 42.0
+    assert rt.store.series("spark01", "disk_pct_srv")[-1][1] == 87.0
+    assert rt.store.series("spark01", "gpu_power")[-1][1] == 41.5
+    assert rt.persist.series("spark01", "disk_pct_root")[-1][1] == 42.0
+    assert rt.persist.series("spark01", "gpu_power")[-1][1] == 41.5
+    # 无磁盘数据的设备不产生指标
+    assert rt.store.series("spark02", "disk_pct_root") == []
+
+
+def test_tick_stores_gen_rate_inst(monkeypatch, flask_app):
+    """Token 瞬时生成速率：相邻两轮采样的计数差/时间差，落内存与 SQLite。"""
+    rt = app_mod.get_runtime()
+    clock = {"t": 1000.0}
+    _install_mocks(monkeypatch, clock)
+
+    app_mod._tick()                      # 首轮：无前值，速率为 None
+    assert rt.state["vllm"]["gen_rate"] is None
+
+    clock["t"] = 1010.0
+    app_mod._tick()                      # 经过 10s 生成 100 tokens → 10 tok/s
+    assert rt.state["vllm"]["gen_rate"] == 10.0
+    pts = rt.store.series("spark01", "gen_rate")
+    assert pts and pts[-1][1] == 10.0
+    assert rt.persist.series("spark01", "gen_rate")[-1][1] == 10.0
+
+    # 重置统计后瞬时速率基线保留，下一轮速率不中断
+    client = flask_app.test_client()
+    client.post("/api/stats/reset", json={})
+    clock["t"] = 1020.0
+    app_mod._tick()
+    assert rt.state["vllm"]["gen_rate"] == 10.0

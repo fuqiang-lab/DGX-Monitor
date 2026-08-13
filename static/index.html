@@ -42,15 +42,18 @@
 <!-- 设备卡片（JS 渲染） -->
 <section id="devices"></section>
 
-<!-- 图表区 -->
+<!-- 图表区（data-chart 与 DASHBOARD_CHARTS.id 对应，设置页可勾选显隐） -->
 <section class="charts">
-  <div class="chart-card"><h3>CPU 使用率</h3><div id="chart-cpu" class="chart"></div></div>
-  <div class="chart-card"><h3>GPU 利用率</h3><div id="chart-gpu" class="chart"></div></div>
-  <div class="chart-card"><h3>内存使用率</h3><div id="chart-mem" class="chart"></div></div>
-  <div class="chart-card"><h3>fabric 网络吞吐（合计）</h3><div id="chart-net" class="chart"></div></div>
-  <div class="chart-card"><h3>有线 &amp; WiFi 网络流量</h3><div id="chart-netall" class="chart"></div></div>
-  <div class="chart-card"><h3>vLLM 请求数</h3><div id="chart-req" class="chart"></div></div>
-  <div class="chart-card full"><h3>设备温度（CPU / GPU）</h3><div id="chart-temp" class="chart"></div></div>
+  <div class="chart-card" data-chart="cpu"><h3>CPU 使用率</h3><div id="chart-cpu" class="chart"></div></div>
+  <div class="chart-card" data-chart="gpu"><h3>GPU 利用率</h3><div id="chart-gpu" class="chart"></div></div>
+  <div class="chart-card" data-chart="mem"><h3>内存使用率</h3><div id="chart-mem" class="chart"></div></div>
+  <div class="chart-card" data-chart="disk"><h3>硬盘使用率</h3><div id="chart-disk" class="chart"></div></div>
+  <div class="chart-card" data-chart="gpupower"><h3>GPU 功耗</h3><div id="chart-gpupower" class="chart"></div></div>
+  <div class="chart-card" data-chart="net"><h3>fabric 网络吞吐（合计）</h3><div id="chart-net" class="chart"></div></div>
+  <div class="chart-card" data-chart="netall"><h3>有线 &amp; WiFi 网络流量</h3><div id="chart-netall" class="chart"></div></div>
+  <div class="chart-card" data-chart="req"><h3>vLLM 请求数</h3><div id="chart-req" class="chart"></div></div>
+  <div class="chart-card" data-chart="tokrate"><h3>Token 生成速率</h3><div id="chart-tokrate" class="chart"></div></div>
+  <div class="chart-card" data-chart="temp"><h3>设备温度（CPU / GPU）</h3><div id="chart-temp" class="chart"></div></div>
 </section>
 
 <!-- 任务列表 -->
@@ -108,6 +111,7 @@
 
 <script src="/auth.js"></script>
 <script src="/vendor/echarts.min.js"></script>
+<script src="/charts.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

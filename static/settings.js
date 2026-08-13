@@ -72,6 +72,11 @@
         db_path: "data/metrics.db",
         retention_days: parseInt(document.getElementById("retention_days").value, 10) || 0,
       },
+      dashboard: {
+        charts: Array.from(document.querySelectorAll("#chart-options input[type=checkbox]"))
+          .filter((cb) => cb.checked)
+          .map((cb) => cb.value),
+      },
       ssh: {
         connect_timeout: parseInt(document.getElementById("ssh_connect_timeout").value, 10) || 8,
         command_timeout: parseInt(document.getElementById("ssh_command_timeout").value, 10) || 90,
@@ -112,6 +117,27 @@
 
   document.getElementById("btn-reload").addEventListener("click", load);
 
+  // 图表显示选项：依据共享清单 DASHBOARD_CHARTS 渲染复选框
+  function renderChartOptions(cfg) {
+    const box = document.getElementById("chart-options");
+    box.textContent = "";
+    const defs = window.DASHBOARD_CHARTS || [];
+    const charts = cfg.dashboard && Array.isArray(cfg.dashboard.charts)
+      ? cfg.dashboard.charts : null;
+    // 空数组（用户全不选）保持全不勾选；未配置（null）时默认全选
+    const enabled = new Set(charts ? charts : defs.map((c) => c.id));
+    defs.forEach((c) => {
+      const label = document.createElement("label");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = c.id;
+      cb.checked = enabled.has(c.id);
+      label.appendChild(cb);
+      label.appendChild(document.createTextNode(c.title));
+      box.appendChild(label);
+    });
+  }
+
   async function load() {
     try {
       const r = await apiFetch("/api/config");
@@ -134,6 +160,7 @@
       document.getElementById("history_points").value = cfg.history_points || 600;
       document.getElementById("retention_days").value =
         (cfg.storage && cfg.storage.retention_days != null) ? cfg.storage.retention_days : 0;
+      renderChartOptions(cfg);
       const ssh = cfg.ssh || {};
       document.getElementById("ssh_connect_timeout").value = ssh.connect_timeout || 8;
       document.getElementById("ssh_command_timeout").value = ssh.command_timeout || 90;

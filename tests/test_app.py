@@ -7,12 +7,14 @@ import app as app_mod
 @pytest.fixture
 def flask_app(tmp_path):
     cfg = tmp_path / "config.json"
+    ret = tmp_path / "data" / "metrics.db"
     cfg.write_text("""
     {
       "listen": {"host": "127.0.0.1", "port": 5099},
       "ssh": {"connect_timeout": 3, "batch_mode": true, "command_timeout": 10},
       "collect_interval": 60,
       "history_points": 100,
+      "storage": {"db_path": "%s", "retention_days": 0},
       "devices": [
         { "id": "spark01", "alias": "DGX-Spark01", "name": "fq-spark-01", "role": "head",   "mgmt_ip": "192.168.0.86" },
         { "id": "spark02", "alias": "DGX-Spark02", "name": "fq-spark-02", "role": "worker", "mgmt_ip": "192.168.0.84" }
@@ -26,7 +28,7 @@ def flask_app(tmp_path):
         "container_name": "dspark-vllm-gx10-vllm-dspark-1"
       }
     }
-    """, encoding="utf-8")
+    """ % str(ret).replace("\\", "\\\\"), encoding="utf-8")
     app = app_mod.create_app(str(cfg), start_loop=False)
     app.config["TESTING"] = True
     yield app
@@ -126,3 +128,34 @@ def test_config_save_invalid(flask_app):
     cur2["devices"][0]["alias"] = ""
     r3 = client.put("/api/config", json=cur2)
     assert r3.status_code == 400
+
+
+def test_api_config_dashboard_default(flask_app):
+    """未配置 dashboard 时返回默认全部图表列表（向后兼容）。"""
+    data = flask_app.test_client().get("/api/config").get_json()
+    assert data["dashboard"]["charts"] == app_mod.DEFAULT_CHARTS
+
+
+def test_config_save_dashboard_charts(flask_app):
+    """保存用户勾选的图表子集，GET 回读一致且热应用。"""
+    client = flask_app.test_client()
+    cur = client.get("/api/config").get_json()
+    cur["dashboard"] = {"charts": ["cpu", "mem", "tokrate"]}
+    r = client.put("/api/config", json=cur)
+    assert r.status_code == 200
+    assert r.get_json()["ok"] is True
+    got = client.get("/api/config").get_json()
+    assert got["dashboard"]["charts"] == ["cpu", "mem", "tokrate"]
+    rt = app_mod.get_runtime()
+    assert rt.cfg["dashboard"]["charts"] == ["cpu", "mem", "tokrate"]
+
+
+def test_config_save_dashboard_empty_keeps_empty(flask_app):
+    """用户全部取消勾选（空数组）应原样保存，不回退为默认全量。"""
+    client = flask_app.test_client()
+    cur = client.get("/api/config").get_json()
+    cur["dashboard"] = {"charts": []}
+    r = client.put("/api/config", json=cur)
+    assert r.status_code == 200
+    got = client.get("/api/config").get_json()
+    assert got["dashboard"]["charts"] == []

@@ -8,9 +8,10 @@
 |---|---|
 | 设备监控 | CPU/内存、GPU（温度/利用率/功耗/显存）、磁盘、网络速率（fabric 200GbE + WiFi）、硬件温度卡（CPU/GPU/SSD/网卡/WiFi，超阈值标红）、全量进程页（按设备动态分列，支持按 CPU/MEM 排序） |
 | vLLM 监控 | `/health` 状态、版本、运行/等待请求数、prompt/generation tokens 与速率、TTFT/E2E 延迟、容器状态、实时日志 |
+| 实时图表 | CPU/GPU 利用率、内存/硬盘使用率、GPU 功耗、fabric 与有线/WiFi 网络吞吐、设备温度、vLLM 请求数与 **Token 生成速率**（tok/s）等曲线；设置页可勾选仪表盘显示哪些图表 |
 | 设备控制 | 一键关机/一键重启（先停 vLLM → 按 worker→head 顺序）、各设备单独重启/关机（需设备端电源免密 sudo） |
 | vLLM 控制 | 启动/重启/停止（head 机 `systemctl dspark-vllm.service`，冷启动约 8-10 分钟，后台任务显示进度） |
-| 配置 | 内置配置页 `/settings`：运行时编辑主机地址/SSH 用户名密码/vLLM 等，保存后**热应用**（免重启） |
+| 配置 | 内置配置页 `/settings`：运行时编辑主机地址/SSH 用户名密码/vLLM/图表显示等，保存后**热应用**（免重启） |
 
 ![系统截图](系统截图.jpeg)
 
@@ -50,6 +51,7 @@ python app.py --host 0.0.0.0   # 允许局域网访问（可选）
 | `auth.token` | **API 认证令牌（可选但强烈建议）**。配置后所有 `/api/*` 需携带 `Authorization: Bearer <token>`；不配置则保持开放（仅建议本机/可信网络使用） |
 | `ssh` | SSH 连接超时、批量模式、命令超时 |
 | `collect_interval` / `history_points` | 采集间隔（秒）/ 历史点数 |
+| `dashboard.charts` | 仪表盘显示的图表 id 列表（缺省全部）。在设置页「📊 图表显示」勾选，保存后立即生效 |
 | `devices[i]` | 每台设备（**可配置任意数量**）：`id`/`name`/`role`(head/worker)/`host`(IP)/`port`/`user`/`password`（留空=密钥免密）/`alias`(免密回退别名) |
 | `vllm.api_base` | vLLM API 地址（head 机局域网 IP） |
 | `vllm.api_key` | API Key（/v1/* 鉴权，健康检查免鉴权） |
@@ -132,7 +134,8 @@ dgx-monitor/
 │   └── store.py              # 历史指标环形缓冲
 ├── static/                   # 前端（原生 JS + 本地化 ECharts）
 │   ├── index.html            # 仪表盘主页
-│   ├── settings.html/.js     # 配置页（编辑并热应用）
+│   ├── charts.js             # 图表清单（仪表盘显隐 & 设置页勾选共用）
+│   ├── settings.html/.js     # 配置页（编辑并热应用，含图表显示选项）
 │   └── processes.html/.js    # 全量进程并排页（可排序）
 ├── scripts/setup-dgx-power.sh
 └── tests/                    # pytest 单测

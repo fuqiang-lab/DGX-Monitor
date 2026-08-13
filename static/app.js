@@ -351,6 +351,36 @@ function mergeSum(...seriesLists) {
     .sort((x, y) => x[0] - y[0]);
 }
 
+/* 图表是否启用：依据设置页保存的 dashboard.charts 列表。
+ * 后端保证该字段为数组；仅当配置缺失（undefined，异常兜底）时回退全显，
+ * 空数组（用户全部取消勾选）表示全部不显示。 */
+function chartEnabled(id) {
+  const cfg = window.__cfg;
+  const list = (cfg && cfg.dashboard && Array.isArray(cfg.dashboard.charts))
+    ? cfg.dashboard.charts : null;
+  return list ? list.indexOf(id) >= 0 : true;
+}
+
+/* 按配置显示/隐藏图表卡片；隐藏时释放 ECharts 实例避免空转 */
+function applyChartVisibility() {
+  const cfg = window.__cfg;
+  const list = (cfg && cfg.dashboard && Array.isArray(cfg.dashboard.charts))
+    ? cfg.dashboard.charts : null;
+  const enabled = list
+    ? new Set(list)
+    : new Set((window.DASHBOARD_CHARTS || []).map((c) => c.id));
+  (window.DASHBOARD_CHARTS || []).forEach(({ id }) => {
+    const card = document.querySelector(`.chart-card[data-chart="${id}"]`);
+    if (!card) return;
+    const show = enabled.has(id);
+    card.style.display = show ? "" : "none";
+    if (!show && charts[id]) {
+      charts[id].dispose();
+      delete charts[id];
+    }
+  });
+}
+
 async function refreshCharts() {
   const ids = deviceOrder;
   if (ids.length === 0) return;
@@ -360,74 +390,117 @@ async function refreshCharts() {
   const colorOf = (i) => COLORS[i % COLORS.length];
 
   // CPU / GPU / 内存：每台设备一条线
-  const cpuPts = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/cpu_pct`)));
-  ensureChart("chart-cpu").setOption(timeOption(
-    ids.map((id, i) => lineSeries(deviceName(id), cpuPts[i].points, colorOf(i))), "%"));
-
-  const gpuPts = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/gpu_util`)));
-  ensureChart("chart-gpu").setOption(timeOption(
-    ids.map((id, i) => lineSeries(deviceName(id), gpuPts[i].points, colorOf(i))), "%"));
-
-  const memPts = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/mem_pct`)));
-  ensureChart("chart-mem").setOption(timeOption(
-    ids.map((id, i) => lineSeries(deviceName(id), memPts[i].points, colorOf(i))), "%"));
-
-  // 设备温度：每台设备一种颜色，CPU 实线 / GPU 虚线
-  const tempSeries = [];
-  for (let i = 0; i < ids.length; i++) {
-    const color = colorOf(i);
-    const [cpuT, gpuT] = await Promise.all([
-      fetchJson(`/api/history/${ids[i]}/cpu_temp`),
-      fetchJson(`/api/history/${ids[i]}/gpu_temp`),
-    ]);
-    tempSeries.push(lineSeries(`${deviceName(ids[i])} CPU`, cpuT.points, color, "°C"));
-    tempSeries.push(lineSeries(`${deviceName(ids[i])} GPU`, gpuT.points, color, "°C", "dashed"));
+  if (chartEnabled("cpu")) {
+    const cpuPts = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/cpu_pct`)));
+    ensureChart("chart-cpu").setOption(timeOption(
+      ids.map((id, i) => lineSeries(deviceName(id), cpuPts[i].points, colorOf(i))), "%"));
   }
-  ensureChart("chart-temp").setOption(timeOption(tempSeries, "°C"));
+
+  if (chartEnabled("gpu")) {
+    const gpuPts = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/gpu_util`)));
+    ensureChart("chart-gpu").setOption(timeOption(
+      ids.map((id, i) => lineSeries(deviceName(id), gpuPts[i].points, colorOf(i))), "%"));
+  }
+
+  if (chartEnabled("mem")) {
+    const memPts = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/mem_pct`)));
+    ensureChart("chart-mem").setOption(timeOption(
+      ids.map((id, i) => lineSeries(deviceName(id), memPts[i].points, colorOf(i))), "%"));
+  }
+
+  // 硬盘使用率：每台设备每个挂载点一条线（/ 实线、/srv 虚线）
+  if (chartEnabled("disk")) {
+    const diskSeries = [];
+    for (let i = 0; i < ids.length; i++) {
+      const color = colorOf(i);
+      const root = await fetchJson(`/api/history/${ids[i]}/disk_pct_root`);
+      const srv = await fetchJson(`/api/history/${ids[i]}/disk_pct_srv`);
+      if (root.points.length) diskSeries.push(lineSeries(`${deviceName(ids[i])} /`, root.points, color));
+      if (srv.points.length) diskSeries.push(lineSeries(`${deviceName(ids[i])} /srv`, srv.points, color, "%", "dashed"));
+    }
+    if (diskSeries.length) ensureChart("chart-disk").setOption(timeOption(diskSeries, "%"));
+  }
+
+  // GPU 功耗：每台设备一条线（W）
+  if (chartEnabled("gpupower")) {
+    const pwPts = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/gpu_power`)));
+    ensureChart("chart-gpupower").setOption(timeOption(
+      ids.map((id, i) => lineSeries(deviceName(id), pwPts[i].points, colorOf(i))), "W"));
+  }
 
   // 网络接口：优先从设备实时数据推断网卡名，避免硬编码新设备取不到
-  const netRx = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/net_rx_${netIface(id)}`)));
-  const netTx = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/net_tx_${netIface(id)}`)));
-  const rxTotal = mergeSum(...netRx.map((r) => r.points));
-  const txTotal = mergeSum(...netTx.map((r) => r.points));
-  ensureChart("chart-net").setOption(timeOption([
-    lineSeries("RX 合计(↓)", rxTotal, "#3ecf7a"),
-    lineSeries("TX 合计(↑)", txTotal, "#e5534b"),
-  ], "B/s"));
+  if (chartEnabled("net")) {
+    const netRx = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/net_rx_${netIface(id)}`)));
+    const netTx = await Promise.all(ids.map((id) => fetchJson(`/api/history/${id}/net_tx_${netIface(id)}`)));
+    const rxTotal = mergeSum(...netRx.map((r) => r.points));
+    const txTotal = mergeSum(...netTx.map((r) => r.points));
+    ensureChart("chart-net").setOption(timeOption([
+      lineSeries("RX 合计(↓)", rxTotal, "#3ecf7a"),
+      lineSeries("TX 合计(↑)", txTotal, "#e5534b"),
+    ], "B/s"));
+  }
 
   // vLLM 请求数：取 head 设备的 vllm_running/waiting（不再硬编码 ids[0]）
-  const headId = vllmHeadId() || ids[0];
-  const running = await fetchJson(`/api/history/${headId}/vllm_running`);
-  const waiting = await fetchJson(`/api/history/${headId}/vllm_waiting`);
-  ensureChart("chart-req").setOption(timeOption([
-    lineSeries("运行中", running.points, "#4f9cf9"),
-    lineSeries("等待中", waiting.points, "#f0a33c"),
-  ], ""));
+  if (chartEnabled("req")) {
+    const headId = vllmHeadId() || ids[0];
+    const running = await fetchJson(`/api/history/${headId}/vllm_running`);
+    const waiting = await fetchJson(`/api/history/${headId}/vllm_waiting`);
+    ensureChart("chart-req").setOption(timeOption([
+      lineSeries("运行中", running.points, "#4f9cf9"),
+      lineSeries("等待中", waiting.points, "#f0a33c"),
+    ], ""));
+  }
+
+  // Token 生成速率：head 设备瞬时生成速率（tok/s）
+  if (chartEnabled("tokrate")) {
+    const headId = vllmHeadId() || ids[0];
+    const gen = await fetchJson(`/api/history/${headId}/gen_rate`);
+    ensureChart("chart-tokrate").setOption(timeOption([
+      lineSeries("生成速率", gen.points, "#3ecf7a"),
+    ], "tok/s"));
+  }
+
+  // 设备温度：每台设备一种颜色，CPU 实线 / GPU 虚线
+  if (chartEnabled("temp")) {
+    const tempSeries = [];
+    for (let i = 0; i < ids.length; i++) {
+      const color = colorOf(i);
+      const [cpuT, gpuT] = await Promise.all([
+        fetchJson(`/api/history/${ids[i]}/cpu_temp`),
+        fetchJson(`/api/history/${ids[i]}/gpu_temp`),
+      ]);
+      tempSeries.push(lineSeries(`${deviceName(ids[i])} CPU`, cpuT.points, color, "°C"));
+      tempSeries.push(lineSeries(`${deviceName(ids[i])} GPU`, gpuT.points, color, "°C", "dashed"));
+    }
+    ensureChart("chart-temp").setOption(timeOption(tempSeries, "°C"));
+  }
 
   // 有线 & WiFi 网络流量（每台设备独立画线）：从各设备实时数据推断接口名
-  const perDevNet = await Promise.all(ids.map(async (id) => {
-    const ifaces = deviceIfaces(devById[id]);   // {wired, wifi}
-    const prev = await Promise.all([
-      fetchJson(`/api/history/${id}/net_rx_${ifaces.wired}`),
-      fetchJson(`/api/history/${id}/net_tx_${ifaces.wired}`),
-    ]);
-    const wf = ifaces.wifi ? await Promise.all([
-      fetchJson(`/api/history/${id}/net_rx_${ifaces.wifi}`),
-      fetchJson(`/api/history/${id}/net_tx_${ifaces.wifi}`),
-    ]) : [{ points: [] }, { points: [] }];
-    return { ifaces, prev, wf };
-  }));
-  const netallSeries = [];
-  perDevNet.forEach((p, i) => {
-    const c = colorOf(i);
-    netallSeries.push(lineSeries(`${deviceName(ids[i])} 有线`,
-      mergeSum(p.prev[0].points, p.prev[1].points), c));
-    if (p.ifaces.wifi) {
-      netallSeries.push(lineSeries(`${deviceName(ids[i])} WiFi`,
-        mergeSum(p.wf[0].points, p.wf[1].points), c));
-    }
-  });
-  ensureChart("chart-netall").setOption(timeOption(netallSeries, "B/s"));
+  if (chartEnabled("netall")) {
+    const perDevNet = await Promise.all(ids.map(async (id) => {
+      const ifaces = deviceIfaces(devById[id]);   // {wired, wifi}
+      const prev = await Promise.all([
+        fetchJson(`/api/history/${id}/net_rx_${ifaces.wired}`),
+        fetchJson(`/api/history/${id}/net_tx_${ifaces.wired}`),
+      ]);
+      const wf = ifaces.wifi ? await Promise.all([
+        fetchJson(`/api/history/${id}/net_rx_${ifaces.wifi}`),
+        fetchJson(`/api/history/${id}/net_tx_${ifaces.wifi}`),
+      ]) : [{ points: [] }, { points: [] }];
+      return { ifaces, prev, wf };
+    }));
+    const netallSeries = [];
+    perDevNet.forEach((p, i) => {
+      const c = colorOf(i);
+      netallSeries.push(lineSeries(`${deviceName(ids[i])} 有线`,
+        mergeSum(p.prev[0].points, p.prev[1].points), c));
+      if (p.ifaces.wifi) {
+        netallSeries.push(lineSeries(`${deviceName(ids[i])} WiFi`,
+          mergeSum(p.wf[0].points, p.wf[1].points), c));
+      }
+    });
+    ensureChart("chart-netall").setOption(timeOption(netallSeries, "B/s"));
+  }
 }
 
 /* ---------- 数据获取 ---------- */
@@ -639,6 +712,7 @@ async function init() {
     const modelTxt = v.model || cfg.model || "-";
     const apiTxt = v.api_base || cfg.api_base || "-";
     $("model-info").textContent = `模型 ${modelTxt} · 后端 ${apiTxt}`;
+    applyChartVisibility();   // 按设置页勾选的图表列表显示/隐藏图表卡片
   }
   bindActions(cfg || {});
   poll();
