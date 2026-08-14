@@ -60,12 +60,11 @@ def _exec_paramiko(cfg: dict, command: str, timeout: int, connect_timeout: int) 
         client.connect(host, port=int(cfg.get("port") or 22),
                        username=user, look_for_keys=True, allow_agent=True, **kwargs)
         try:
-            import time
-            end = time.time() + timeout
             _stdin, _stdout, _stderr = client.exec_command(command, timeout=timeout)
-            # 读取全部输出（exec_command 的 channel 有内置 timeout）
-            out = _stdout.read(timeout).decode("utf-8", errors="replace")
-            err = _stderr.read(timeout).decode("utf-8", errors="replace")
+            # 读取全部输出（exec_command 的 channel 已带 timeout，read() 读到 EOF）
+            # 注意：read(timeout) 会把 timeout 当作"最多读多少字节"，切勿传字节数
+            out = _stdout.read().decode("utf-8", errors="replace")
+            err = _stderr.read().decode("utf-8", errors="replace")
             rc = _stdout.channel.recv_exit_status()
             return SSHResult(rc, out, err)
         finally:

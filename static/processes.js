@@ -1,7 +1,9 @@
-/* 设备进程查看页：读取 /api/processes/<id> 每台设备全量进程，动态列并排展示，表头 CPU/MEM 可点排序 */
+/* 设备进程查看页：读取 /api/processes/<id> 每台设备全量进程，动态列并排展示，表头 CPU/MEM 可点排序
+   支持 ?device=<id> 参数：只展示该设备的进程，否则展示全部设备 */
 "use strict";
 (function () {
   const POLL_MS = 5000;
+  const onlyId = new URLSearchParams(location.search).get("device");
   const colsEl = document.getElementById("cols");
   const lastUpdate = document.getElementById("last-update");
 
@@ -95,7 +97,16 @@
       lastUpdate.textContent = "连接失败: " + e.message;
       return;
     }
-    const ids = Object.keys(overview.devices || {});
+    let ids = Object.keys(overview.devices || {});
+    if (onlyId) {
+      ids = ids.filter((id) => id === onlyId);
+      if (ids.length === 0) {
+        colsEl.textContent = "";
+        idxs.length = 0; sortState.length = 0; procsCache.length = 0; deviceCache.length = 0;
+        lastUpdate.textContent = "未找到设备: " + esc(onlyId);
+        return;
+      }
+    }
     // 重建列：设备集合变化时（增多/减少）重建列容器
     if (JSON.stringify(ids) !== JSON.stringify(idxs)) {
       colsEl.textContent = "";

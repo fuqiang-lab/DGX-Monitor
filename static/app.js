@@ -148,7 +148,8 @@ function deviceCard(d) {
   procsBtn.textContent = "🔍 进程";
   procsBtn.title = "在新窗口查看各设备 " + d.name + " 的运行进程";
   procsBtn.addEventListener("click", () => {
-    window.open("/processes.html", "_blank", "noopener,width=1400,height=900");
+    window.open("/processes.html?device=" + encodeURIComponent(d.id),
+                "_blank", "noopener,width=1400,height=900");
   });
   card.appendChild(procsBtn);
 
