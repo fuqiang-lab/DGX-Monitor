@@ -1,0 +1,28 @@
+services:
+  dgx-monitor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: dgx-monitor:latest
+    container_name: dgx-monitor
+    restart: unless-stopped
+    ports:
+      # 宿主机 5000 -> 容器 5000（config.json 的 listen.port，默认 5000）
+      - "5000:5000"
+    volumes:
+      # config.json 含 SSH 密码/API key 等敏感信息：不 COPY 进镜像，运行时挂载（可写，设置页保存会写回）
+      - ./config.json:/app/config.json
+      # SQLite 历史数据持久化到宿主机
+      - ./data:/app/data
+      # SSH 密钥/known_hosts（Windows 挂载默认 777，entrypoint 会修正权限）
+      - ${HOME}/.ssh:/host-ssh:ro
+      # NVIDIA Sync 生成的 SSH 别名配置（DGX-Spark0x，含 nvsync.key），entrypoint 合并进容器 ssh config
+      - "${LOCALAPPDATA}/NVIDIA Corporation/Sync/config:/nvsync:ro"
+    environment:
+      # 与宿主机一致的时区（历史导出/时间戳展示）
+      - TZ=Asia/Shanghai
+    # 可选：限制资源
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 512M

@@ -38,8 +38,52 @@ python app.py --host 0.0.0.0   # 允许局域网访问（可选）
 
 打开 `http://127.0.0.1:5000` 即可看到仪表盘。数据每 5 秒自动刷新。
 
-> 一键启动脚本支持**交互菜单**：检测运行状态，未运行显示【前台/后台启动】，
-> 运行中显示【重启/停止/状态】，并含 PID 管理与端口残留清理。
+## Docker 部署
+
+将监控服务容器化运行（推荐用于长期部署/开机自启），仓库内置完整 Docker 配置：
+
+| 文件 | 说明 |
+|---|---|
+| `Dockerfile` | 基于 `python:3.11-slim`，安装运行时依赖与 `openssh-client`（SSH 别名免密回退需要） |
+| `docker-compose.yml` | 端口映射、数据卷、config/SSH 挂载、时区、`restart: unless-stopped` 自启 |
+| `.dockerignore` | 排除 `config.json`（敏感）与运行产物，确保不入镜像 |
+| `docker-entrypoint.sh` | 容器入口：修正挂载 SSH 文件权限 + 合并 NVIDIA Sync 别名 |
+
+### 启动
+
+```bash
+cd dgx-monitor
+docker compose up -d --build    # 首次构建并后台启动
+```
+
+打开 `http://127.0.0.1:5000` 即可看到仪表盘（端口取 `config.json` 的 `listen.port`）。
+
+### 容器挂载与敏感信息
+
+- **`config.json` 不 COPY 进镜像**：含 SSH 密码/IP/API key，通过 `- ./config.json:/app/config.json` 运行时挂载（可写，设置页保存会写回热应用）；镜像内只有脱敏模板。
+- **历史数据持久化**：`- ./data:/app/data`，SQLite（`data/metrics.db`）落在宿主机，容器重建/重启不丢数据。
+- **SSH 免密回退**：宿主机 `~/.ssh` 只读挂载到 `/host-ssh`，NVIDIA Sync 配置
+  （`%LOCALAPPDATA%\NVIDIA Corporation\Sync\config`，含 `ssh_config` 与 `nvsync.key`）
+  只读挂载到 `/nvsync`。entrypoint 启动时将其复制到容器可写层 `/root/.ssh`、
+  修正权限（目录 700/私钥与 config 600，Windows 挂载默认 777 会被 OpenSSH 拒绝）、
+  并把 `DGX-Spark0x` 别名与 Windows 绝对路径重写为容器内路径——`alias` 免密模式开箱即用。
+
+### 日常运维
+
+```bash
+docker compose up -d --build    # 构建并启动
+docker compose logs -f          # 查看日志
+docker compose restart          # 重启
+docker compose down             # 停止（数据保留在 ./data）
+docker compose ps               # 状态（含 HEALTHCHECK）
+```
+
+### 注意事项
+
+- **镜像加速**：Docker Hub 直连失败时，在 `~/.docker/daemon.json` 配置国内镜像加速器
+  （如 `https://docker.1ms.run`、`https://docker.m.daocloud.io`）后重启 Docker Desktop 再构建。
+- **环境变量依赖**：compose 中 `${HOME}` / `${LOCALAPPDATA}` 取自当前 Windows 用户，换机器/用户需相应调整。
+- 容器内固定监听 `0.0.0.0`（`app.py --host 0.0.0.0`），由 compose 映射到宿主机端口。
 
 ## 配置说明 (config.json)
 
@@ -125,6 +169,10 @@ dgx-monitor/
 ├── config.example.json       # 脱敏配置模板（config.json 不入库）
 ├── dgx-monitor.sh            # 一键启动脚本（Git Bash，交互菜单）
 ├── dgx-monitor.cmd           # Windows 启动器（cmd 双击，带 pause 防闪退）
+├── Dockerfile                # 容器镜像构建（python:3.11-slim + openssh-client）
+├── docker-compose.yml        # 容器编排（端口/数据卷/config/SSH 挂载）
+├── .dockerignore             # 构建上下文排除（敏感配置与运行产物）
+├── docker-entrypoint.sh      # 容器入口（SSH 权限修正 + NVIDIA Sync 别名合并）
 ├── dgx_monitor/
 │   ├── runtime.py            # 可热重载的运行容器（配置热应用）
 │   ├── ssh.py                # SSH 执行（paramiko 密码/密钥 + 系统 ssh 回退）

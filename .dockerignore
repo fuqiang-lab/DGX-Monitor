@@ -1,0 +1,29 @@
+# 敏感配置不入镜像（含 SSH 密码/主机 IP/API key）
+config.json
+
+# 运行期数据与产物
+data/
+*.db
+*.db-wal
+*.db-shm
+.dgx-monitor.pid
+.dgx-monitor.log
+.dgx-monitor.out.log
+.dgx-monitor.err.log
+
+# 开发/测试与版本控制
+.git/
+.gitignore
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+tests/
+*.md
+*.jpeg
+
+# Docker 自身
+Dockerfile
+.dockerignore
+docker-compose.yml
