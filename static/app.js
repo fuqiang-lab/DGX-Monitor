@@ -224,7 +224,7 @@ function renderVllm(v, cfg) {
   const m = v.metrics || {};
   $("vllm-running").textContent = m.running != null ? fmtCount(m.running) : "-";
   $("vllm-waiting").textContent = m.waiting != null ? fmtCount(m.waiting) : "-";
-  $("vllm-prompt").textContent = fmtCount(m.prompt_tokens_total) + " / 累计生成 " + fmtCount(m.generation_tokens_total);
+  $("vllm-prompt").textContent = fmtCount(m.prompt_tokens_total) + " / 累计生成 " + fmtCount(v.gen_total);
 
   // token 速率
   if (prevTokens != null && v.reachable &&
