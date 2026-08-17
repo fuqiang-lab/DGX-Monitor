@@ -21,17 +21,17 @@
 <section id="vllm-card" class="card vllm">
   <h2>🧠 vLLM 服务 <span id="vllm-badge" class="badge">检测中…</span></h2>
   <div class="vllm-grid">
-    <div class="metric"><label>运行请求</label><span id="vllm-running">-</span></div>
-    <div class="metric"><label>等待请求</label><span id="vllm-waiting">-</span></div>
-    <div class="metric"><label>Prompt tokens</label><span id="vllm-prompt">-</span></div>
-    <div class="metric"><label>生成速率</label><span id="vllm-genrate">-</span></div>
-    <div class="metric"><label>平均生成速率</label><span id="vllm-genavg">-</span></div>
-    <div class="metric"><label>TTFT 均值</label><span id="vllm-ttft">-</span></div>
-    <div class="metric"><label>E2E 均值</label><span id="vllm-e2e">-</span></div>
+    <div class="metric"><label>运行请求</label><span id="vllm-running" data-tip="当前正在生成输出的请求数（gauge：vllm:num_requests_running）">-</span></div>
+    <div class="metric"><label>等待请求</label><span id="vllm-waiting" data-tip="排队等待调度的请求数（gauge：vllm:num_requests_waiting）">-</span></div>
+    <div class="metric"><label>Prompt tokens</label><span id="vllm-prompt" data-tip="自 vLLM 启动以来的累计输入 token 数（counter：vllm:prompt_tokens_total）。仅在新请求 prefill 时增长，空闲或长生成阶段保持不变，vLLM 重启后清零">-</span></div>
+    <div class="metric"><label>生成速率</label><span id="vllm-genrate" data-tip="瞬时生成速率（tok/s）＝相邻两次采样 generation_tokens_total 增量 ÷ 时间差">-</span></div>
+    <div class="metric"><label>平均生成速率</label><span id="vllm-genavg" data-tip="自最近一次「重置统计数据」以来的平均生成速率（tok/s）＝累计生成量 ÷ 耗时，跟随重置按钮从 0 重新统计">-</span></div>
+    <div class="metric"><label>TTFT 均值</label><span id="vllm-ttft" data-tip="首 token 延迟平均值（秒）＝time_to_first_token_seconds_sum ÷ count">-</span></div>
+    <div class="metric"><label>E2E 均值</label><span id="vllm-e2e" data-tip="端到端请求延迟平均值（秒）＝e2e_request_latency_seconds_sum ÷ count">-</span></div>
   </div>
   <div class="vllm-info">
-    <div class="metric wide"><label>模型</label><span id="vllm-model">-</span></div>
-    <div class="metric wide"><label>版本</label><span id="vllm-version">-</span></div>
+    <div class="metric wide"><label>模型</label><span id="vllm-model" data-tip="当前部署的模型名（config.json → vllm.model）">-</span></div>
+    <div class="metric wide"><label>版本</label><span id="vllm-version" data-tip="vLLM 服务版本（/version 接口）">-</span></div>
   </div>
   <div class="actions">
     <button id="btn-reset-stats" class="btn" title="清空自重置以来的 token 统计，平均生成速率从 0 重新统计">🗑 重置统计数据</button>

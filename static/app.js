@@ -226,10 +226,10 @@ function renderVllm(v, cfg) {
   $("vllm-waiting").textContent = m.waiting != null ? fmtCount(m.waiting) : "-";
   $("vllm-prompt").textContent = fmtCount(m.prompt_tokens_total) + " / 累计生成 " + fmtCount(v.gen_total);
 
-  // token 速率
+  // token 速率（瞬时）：相邻两次采样 generation 增量 ÷ 时间差。v.ts 为秒（time.time）
   if (prevTokens != null && v.reachable &&
-      m.prompt_tokens_total != null && lastVllm && lastVllm.ts) {
-    const dt = (v.ts - lastVllm.ts) / 1000 || 0;
+      m.generation_tokens_total != null && lastVllm && lastVllm.ts) {
+    const dt = (v.ts - lastVllm.ts) || 0;
     if (dt > 0) {
       const dGen = (m.generation_tokens_total || 0) - (lastVllm.metrics?.generation_tokens_total || 0);
       $("vllm-genrate").textContent = fmtCount(Math.max(0, dGen) / dt) + " tok/s";
