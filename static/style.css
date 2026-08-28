@@ -38,22 +38,33 @@ header h1 { font-size: 20px; }
 .role.worker { color: var(--warn); border-color: var(--warn); }
 
 /* vLLM 卡片 */
+/* 参数框宽度自适应内容：基准取「标签 + 数值」的实际宽度（flex-basis: auto），
+   不额外拉伸（避免内容少却很宽），一行放不下自动换行（避免内容多却装不下） */
 .vllm-grid {
-  display: grid;
-  grid-template-columns: 92px 92px repeat(5, 1fr);  /* 前两列=运行请求/等待请求(数字)，后五列自适应加宽（含平均生成速率，共 7 项一行） */
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px; margin-bottom: 12px;
 }
-@media (max-width: 900px) {
-  .vllm-grid { grid-template-columns: repeat(3, 1fr); }
+.vllm-grid .metric {
+  flex: 0 1 auto;   /* grow=0 不被拉宽；shrink=1 单行放不下时可收缩 */
+  min-width: 96px;  /* 内容极短（如单个数字）时的下限，避免挤成一条缝 */
+  max-width: 100%;  /* 超长内容（如连接错误提示）不撑破卡片 */
 }
-@media (max-width: 520px) {
-  .vllm-grid { grid-template-columns: repeat(2, 1fr); }
-}
+/* 标签整行参与宽度计算：不折行，保证「装得下」而不是被压成两行 */
+.vllm-grid .metric label { white-space: nowrap; }
+/* 数值默认按内容撑开，仅超长文本（如错误提示）才在框内换行 */
+.vllm-grid .metric span { overflow-wrap: anywhere; }
+/* 模型 / 版本：同样按内容自适应（模型名长则宽，版本号短则窄） */
 .vllm-info {
-  display: grid; grid-template-columns: 1fr 1fr;
+  display: flex; flex-wrap: wrap;
   gap: 8px; margin-bottom: 12px;
 }
-@media (max-width: 700px) { .vllm-info { grid-template-columns: 1fr; } }
+.vllm-info .metric {
+  flex: 0 1 auto;
+  min-width: 120px;
+  max-width: 100%;
+}
+.vllm-info .metric label { white-space: nowrap; }
 .metric.wide span {
   font-size: 13px; font-weight: 500;
   overflow-wrap: anywhere; word-break: break-all;
