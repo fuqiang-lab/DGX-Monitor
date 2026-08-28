@@ -210,6 +210,14 @@ function hwItem(name, tempC, warnThreshold) {
 }
 
 /* ---------- vLLM 卡片 ---------- */
+/* 秒值格式化：自适应精度（TPOT 约 0.01-0.1s 需保留 4 位小数） */
+function fmtSec(v) {
+  if (v == null || isNaN(v)) return "-";
+  if (v >= 100) return v.toFixed(1) + " s";
+  if (v >= 1) return v.toFixed(3) + " s";
+  return v.toFixed(4) + " s";
+}
+
 function renderVllm(v, cfg) {
   const badge = $("vllm-badge");
   if (v.reachable) {
@@ -224,7 +232,9 @@ function renderVllm(v, cfg) {
   const m = v.metrics || {};
   $("vllm-running").textContent = m.running != null ? fmtCount(m.running) : "-";
   $("vllm-waiting").textContent = m.waiting != null ? fmtCount(m.waiting) : "-";
-  $("vllm-prompt").textContent = fmtCount(m.prompt_tokens_total) + " / 累计生成 " + fmtCount(v.gen_total);
+  // 累计输入 tokens（自 vLLM 启动）与累计生成 tokens（自最近一次重置）分开展示
+  $("vllm-prompt").textContent = fmtCount(m.prompt_tokens_total);
+  $("vllm-gentotal").textContent = fmtCount(v.gen_total);
 
   // token 速率（瞬时）：相邻两次采样 generation 增量 ÷ 时间差。v.ts 为秒（time.time）
   if (prevTokens != null && v.reachable &&
@@ -249,9 +259,18 @@ function renderVllm(v, cfg) {
   $("vllm-prefill").textContent =
     v.prefill_rate != null ? fmtCount(v.prefill_rate) + " tok/s" : "-";
   $("vllm-kvcache").textContent = m.kv_cache_pct != null ? fmtCount(m.kv_cache_pct) + " %" : "-";
+  $("vllm-gpucache").textContent = m.gpu_cache_pct != null ? fmtCount(m.gpu_cache_pct) + " %" : "-";
   $("vllm-prefixh").textContent = m.prefix_hit_rate != null ? fmtCount(m.prefix_hit_rate) + " %" : "-";
-  $("vllm-ttft").textContent = m.ttft_avg != null ? m.ttft_avg + " s" : "-";
-  $("vllm-e2e").textContent = m.e2e_avg != null ? m.e2e_avg + " s" : "-";
+  $("vllm-ttft").textContent = fmtSec(m.ttft_avg);
+  $("vllm-tpot").textContent = fmtSec(m.tpot_avg);
+  $("vllm-e2e").textContent = fmtSec(m.e2e_avg);
+  $("vllm-queue").textContent = fmtSec(m.queue_avg);
+  $("vllm-infer").textContent = fmtSec(m.infer_avg);
+  $("vllm-avgprompt").textContent = m.req_prompt_avg != null ? fmtCount(m.req_prompt_avg) : "-";
+  $("vllm-avggen").textContent = m.req_gen_avg != null ? fmtCount(m.req_gen_avg) : "-";
+  $("vllm-swapped").textContent = m.swapped != null ? fmtCount(m.swapped) : "-";
+  $("vllm-preempt").textContent = m.preemptions_total != null ? fmtCount(m.preemptions_total) : "-";
+  $("vllm-success").textContent = m.success_total != null ? fmtCount(m.success_total) : "-";
   if (v.error && !v.reachable) $("vllm-ttft").textContent = "⚠ " + v.error;
 }
 
@@ -384,6 +403,20 @@ function applyChartVisibility() {
       charts[id].dispose();
       delete charts[id];
     }
+  });
+}
+
+/* 按配置显示/隐藏 vLLM 卡片参数框（dashboard.vllm_metrics，语义同 charts）。
+ * 未配置（undefined）时回退全显；显式空数组表示全部不显示（模型/版本不受控）。 */
+function applyVllmVisibility() {
+  const cfg = window.__cfg;
+  const list = (cfg && cfg.dashboard && Array.isArray(cfg.dashboard.vllm_metrics))
+    ? cfg.dashboard.vllm_metrics : null;
+  const enabled = list
+    ? new Set(list)
+    : new Set((window.VLLM_METRICS || []).map((c) => c.id));
+  document.querySelectorAll("#vllm-card .metric[data-vmetric]").forEach((box) => {
+    box.style.display = enabled.has(box.dataset.vmetric) ? "" : "none";
   });
 }
 
@@ -719,6 +752,7 @@ async function init() {
     const apiTxt = v.api_base || cfg.api_base || "-";
     $("model-info").textContent = `模型 ${modelTxt} · 后端 ${apiTxt}`;
     applyChartVisibility();   // 按设置页勾选的图表列表显示/隐藏图表卡片
+    applyVllmVisibility();    // 按设置页勾选的参数列表显示/隐藏 vLLM 参数框
   }
   bindActions(cfg || {});
   poll();

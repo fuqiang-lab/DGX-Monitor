@@ -17,20 +17,30 @@
   </div>
 </header>
 
-<!-- vLLM 状态卡片 -->
+<!-- vLLM 状态卡片（data-vmetric 与 charts.js 的 VLLM_METRICS.id 对应，设置页可勾选显隐） -->
 <section id="vllm-card" class="card vllm">
   <h2>🧠 vLLM 服务 <span id="vllm-badge" class="badge">检测中…</span></h2>
   <div class="vllm-grid">
-    <div class="metric"><label>运行请求</label><span id="vllm-running" data-tip="当前正在生成输出的请求数（gauge：vllm:num_requests_running）">-</span></div>
-    <div class="metric"><label>等待请求</label><span id="vllm-waiting" data-tip="排队等待调度的请求数（gauge：vllm:num_requests_waiting）">-</span></div>
-    <div class="metric"><label>Prompt tokens</label><span id="vllm-prompt" data-tip="自 vLLM 启动以来的累计输入 token 数（counter：vllm:prompt_tokens_total）。仅在新请求 prefill 时增长，空闲或长生成阶段保持不变，vLLM 重启后清零">-</span></div>
-    <div class="metric"><label>生成速率</label><span id="vllm-genrate" data-tip="瞬时生成速率（tok/s）＝相邻两次采样 generation_tokens_total 增量 ÷ 时间差">-</span></div>
-    <div class="metric"><label>平均生成速率</label><span id="vllm-genavg" data-tip="自最近一次「重置统计数据」以来的平均生成速率（tok/s）＝累计生成量 ÷ 耗时，跟随重置按钮从 0 重新统计">-</span></div>
-    <div class="metric"><label>输入(prefill)速率</label><span id="vllm-prefill" data-tip="瞬时 prefill 输入速率（tok/s）＝相邻两次采样 prompt_tokens_total 增量 ÷ 时间差。注意含前缀缓存命中的 token；要排除缓存看真正 GPU prefill 需 local_compute 口径">-</span></div>
-    <div class="metric"><label>KV 占用</label><span id="vllm-kvcache" data-tip="KV 缓存占用百分比（gauge：vllm:kv_cache_usage_perc）。持续逼近 ~90% 会开始排队/抢占，需扩容或降并发">-</span></div>
-    <div class="metric"><label>Prefix 命中</label><span id="vllm-prefixh" data-tip="前缀缓存命中率（%）＝prefix_cache_hits_total ÷ prefix_cache_queries_total。命中率高说明重复共享前缀被复用，prefill 更省算力">-</span></div>
-    <div class="metric"><label>TTFT 均值</label><span id="vllm-ttft" data-tip="首 token 延迟平均值（秒）＝time_to_first_token_seconds_sum ÷ count">-</span></div>
-    <div class="metric"><label>E2E 均值</label><span id="vllm-e2e" data-tip="端到端请求延迟平均值（秒）＝e2e_request_latency_seconds_sum ÷ count">-</span></div>
+    <div class="metric" data-vmetric="running"><label>运行请求</label><span id="vllm-running" data-tip="当前正在生成输出的请求数（gauge：vllm:num_requests_running）">-</span></div>
+    <div class="metric" data-vmetric="waiting"><label>等待请求</label><span id="vllm-waiting" data-tip="排队等待调度的请求数（gauge：vllm:num_requests_waiting）">-</span></div>
+    <div class="metric" data-vmetric="prompt"><label>输入 tokens</label><span id="vllm-prompt" data-tip="自 vLLM 启动以来的累计输入 token 数（counter：vllm:prompt_tokens_total）。仅在新请求 prefill 时增长，空闲或长生成阶段保持不变，vLLM 重启后清零">-</span></div>
+    <div class="metric" data-vmetric="gentotal"><label>生成 tokens</label><span id="vllm-gentotal" data-tip="自最近一次「重置统计数据」以来的累计生成 token 数（generation_tokens_total 相对重置基线的增量），跟随重置按钮从 0 重新统计，vLLM 重启后归零重建基线">-</span></div>
+    <div class="metric" data-vmetric="genrate"><label>生成速率</label><span id="vllm-genrate" data-tip="瞬时生成速率（tok/s）＝相邻两次采样 generation_tokens_total 增量 ÷ 时间差">-</span></div>
+    <div class="metric" data-vmetric="genavg"><label>平均生成速率</label><span id="vllm-genavg" data-tip="自最近一次「重置统计数据」以来的平均生成速率（tok/s）＝累计生成量 ÷ 耗时，跟随重置按钮从 0 重新统计">-</span></div>
+    <div class="metric" data-vmetric="prefill"><label>输入(prefill)速率</label><span id="vllm-prefill" data-tip="瞬时 prefill 输入速率（tok/s）＝相邻两次采样 prompt_tokens_total 增量 ÷ 时间差。注意含前缀缓存命中的 token；要排除缓存看真正 GPU prefill 需 local_compute 口径">-</span></div>
+    <div class="metric" data-vmetric="kvcache"><label>KV 占用</label><span id="vllm-kvcache" data-tip="KV 缓存占用百分比（gauge：vllm:kv_cache_usage_perc）。持续逼近 ~90% 会开始排队/抢占，需扩容或降并发">-</span></div>
+    <div class="metric" data-vmetric="gpucache"><label>GPU 缓存</label><span id="vllm-gpucache" data-tip="GPU KV 缓存占用百分比（gauge：vllm:gpu_cache_usage_perc）。较新版本 vLLM 用它替代 kv_cache_usage_perc，两者语义相同，显示哪个取决于版本">-</span></div>
+    <div class="metric" data-vmetric="prefixh"><label>Prefix 命中</label><span id="vllm-prefixh" data-tip="前缀缓存命中率（%）＝prefix_cache_hits_total ÷ prefix_cache_queries_total。命中率高说明重复共享前缀被复用，prefill 更省算力">-</span></div>
+    <div class="metric" data-vmetric="ttft"><label>TTFT 均值</label><span id="vllm-ttft" data-tip="首 token 延迟平均值（秒）＝time_to_first_token_seconds_sum ÷ count">-</span></div>
+    <div class="metric" data-vmetric="tpot"><label>TPOT 均值</label><span id="vllm-tpot" data-tip="每输出 token 平均耗时（秒）＝time_per_output_token_seconds_sum ÷ count，反映解码阶段吞吐，越小越好；与生成速率互为印证">-</span></div>
+    <div class="metric" data-vmetric="e2e"><label>E2E 均值</label><span id="vllm-e2e" data-tip="端到端请求延迟平均值（秒）＝e2e_request_latency_seconds_sum ÷ count">-</span></div>
+    <div class="metric" data-vmetric="queue"><label>排队均值</label><span id="vllm-queue" data-tip="请求排队等待平均耗时（秒）＝request_queue_time_seconds_sum ÷ count。持续偏高说明调度压力大或并发过高">-</span></div>
+    <div class="metric" data-vmetric="infer"><label>推理均值</label><span id="vllm-infer" data-tip="请求推理阶段平均耗时（秒）＝request_inference_time_seconds_sum ÷ count，不含排队等待时间">-</span></div>
+    <div class="metric" data-vmetric="avgprompt"><label>平均输入长度</label><span id="vllm-avgprompt" data-tip="平均每请求输入 token 数＝request_prompt_tokens_sum ÷ count，用于估算上下文负载与成本">-</span></div>
+    <div class="metric" data-vmetric="avggen"><label>平均生成长度</label><span id="vllm-avggen" data-tip="平均每请求生成 token 数＝request_generation_tokens_sum ÷ count，过长会拉高 E2E 与 KV 占用">-</span></div>
+    <div class="metric" data-vmetric="swapped"><label>交换请求</label><span id="vllm-swapped" data-tip="被换出到 CPU 内存的请求数（gauge：vllm:num_requests_swapped）。非 0 说明显存吃紧，已在发生抢占换出">-</span></div>
+    <div class="metric" data-vmetric="preempt"><label>抢占次数</label><span id="vllm-preempt" data-tip="累计抢占次数（counter：vllm:num_preemptions_total）。vLLM 显存不足时会回收进行中的序列重算，持续增长需扩容或降并发">-</span></div>
+    <div class="metric" data-vmetric="success"><label>完成请求</label><span id="vllm-success" data-tip="完成请求总数（counter：vllm:request_success_total，含正常结束与中途取消），vLLM 重启后清零">-</span></div>
   </div>
   <div class="vllm-info">
     <div class="metric wide"><label>模型</label><span id="vllm-model" data-tip="当前部署的模型名（config.json → vllm.model）">-</span></div>

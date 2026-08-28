@@ -76,6 +76,10 @@
         charts: Array.from(document.querySelectorAll("#chart-options input[type=checkbox]"))
           .filter((cb) => cb.checked)
           .map((cb) => cb.value),
+        // 首页 vLLM 卡片显示哪些参数（与 charts 同语义：空数组=全部不显示）
+        vllm_metrics: Array.from(document.querySelectorAll("#vllm-metric-options input[type=checkbox]"))
+          .filter((cb) => cb.checked)
+          .map((cb) => cb.value),
       },
       ssh: {
         connect_timeout: parseInt(document.getElementById("ssh_connect_timeout").value, 10) || 8,
@@ -138,6 +142,26 @@
     });
   }
 
+  // vLLM 参数显示选项：依据共享清单 VLLM_METRICS 渲染复选框（语义同图表勾选）
+  function renderVllmMetricOptions(cfg) {
+    const box = document.getElementById("vllm-metric-options");
+    box.textContent = "";
+    const defs = window.VLLM_METRICS || [];
+    const items = cfg.dashboard && Array.isArray(cfg.dashboard.vllm_metrics)
+      ? cfg.dashboard.vllm_metrics : null;
+    const enabled = new Set(items ? items : defs.map((c) => c.id));
+    defs.forEach((c) => {
+      const label = document.createElement("label");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = c.id;
+      cb.checked = enabled.has(c.id);
+      label.appendChild(cb);
+      label.appendChild(document.createTextNode(c.title));
+      box.appendChild(label);
+    });
+  }
+
   async function load() {
     try {
       const r = await apiFetch("/api/config");
@@ -161,6 +185,7 @@
       document.getElementById("retention_days").value =
         (cfg.storage && cfg.storage.retention_days != null) ? cfg.storage.retention_days : 0;
       renderChartOptions(cfg);
+      renderVllmMetricOptions(cfg);
       const ssh = cfg.ssh || {};
       document.getElementById("ssh_connect_timeout").value = ssh.connect_timeout || 8;
       document.getElementById("ssh_command_timeout").value = ssh.command_timeout || 90;

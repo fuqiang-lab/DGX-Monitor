@@ -50,6 +50,16 @@ DEFAULT_CHARTS = [
     "net", "netall", "req", "tokrate", "temp",
 ]
 
+# vLLM 卡片可显示参数清单（与 static/charts.js 的 VLLM_METRICS 顺序一致，
+# id 对应 index.html 中 .metric[data-vmetric] 与 app.js 的渲染键）。
+# 设置页可勾选子集，未配置（旧配置）时默认全部显示。
+DEFAULT_VLLM_METRICS = [
+    "running", "waiting", "prompt", "gentotal", "genrate", "genavg",
+    "prefill", "kvcache", "gpucache", "prefixh",
+    "ttft", "tpot", "e2e", "queue", "infer",
+    "avgprompt", "avggen", "swapped", "preempt", "success",
+]
+
 
 def _disk_metric(target) -> str | None:
     """磁盘挂载点 → 持久化指标名：'/' → disk_pct_root，'/srv' → disk_pct_srv，
@@ -86,6 +96,15 @@ def _dashboard_charts(cfg: dict) -> list[str]:
     return list(DEFAULT_CHARTS)
 
 
+def _vllm_metrics(cfg: dict) -> list[str]:
+    """读取 dashboard.vllm_metrics（首页 vLLM 卡片显示哪些参数），
+    语义与 _dashboard_charts 一致：显式数组原样返回，未配置回退全量。"""
+    items = (cfg.get("dashboard") or {}).get("vllm_metrics")
+    if isinstance(items, list):
+        return items
+    return list(DEFAULT_VLLM_METRICS)
+
+
 def _public_config(cfg: dict) -> dict:
     """配置脱敏视图（白名单）：仅返回页面所需字段，敏感字段一律不带。"""
     device_keys = ("id", "name", "role", "host", "port", "user", "alias", "mgmt_ip")
@@ -109,7 +128,8 @@ def _public_config(cfg: dict) -> dict:
         "history_points": cfg.get("history_points", 600),
         "storage": cfg.get("storage", {"db_path": "data/metrics.db", "retention_days": 0}),
         # 区分「未配置」（回退全量）与「显式空数组」（用户全部取消勾选）
-        "dashboard": {"charts": _dashboard_charts(cfg)},
+        "dashboard": {"charts": _dashboard_charts(cfg),
+                      "vllm_metrics": _vllm_metrics(cfg)},
         "devices": devices,
         "vllm": vllm_view,
     }

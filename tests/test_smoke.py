@@ -45,6 +45,18 @@ vllm:time_to_first_token_seconds_sum{engine="0",model_name="deepseek-v4-flash-07
 vllm:time_to_first_token_seconds_count{engine="0",model_name="deepseek-v4-flash-0731"} 483.0
 vllm:e2e_request_latency_seconds_sum{engine="0",model_name="deepseek-v4-flash-0731"} 9000.25
 vllm:e2e_request_latency_seconds_count{engine="0",model_name="deepseek-v4-flash-0731"} 483.0
+vllm:time_per_output_token_seconds_sum{engine="0",model_name="deepseek-v4-flash-0731"} 12.3
+vllm:time_per_output_token_seconds_count{engine="0",model_name="deepseek-v4-flash-0731"} 483.0
+vllm:request_queue_time_seconds_sum{engine="0",model_name="deepseek-v4-flash-0731"} 30.25
+vllm:request_queue_time_seconds_count{engine="0",model_name="deepseek-v4-flash-0731"} 483.0
+vllm:request_inference_time_seconds_sum{engine="0",model_name="deepseek-v4-flash-0731"} 8000.5
+vllm:request_inference_time_seconds_count{engine="0",model_name="deepseek-v4-flash-0731"} 483.0
+vllm:request_prompt_tokens_sum{engine="0",model_name="deepseek-v4-flash-0731"} 74200000.0
+vllm:request_prompt_tokens_count{engine="0",model_name="deepseek-v4-flash-0731"} 483.0
+vllm:request_generation_tokens_sum{engine="0",model_name="deepseek-v4-flash-0731"} 410000.0
+vllm:request_generation_tokens_count{engine="0",model_name="deepseek-v4-flash-0731"} 483.0
+vllm:request_success_total{engine="0",model_name="deepseek-v4-flash-0731"} 481.0
+vllm:gpu_cache_usage_perc{engine="0",model_name="deepseek-v4-flash-0731"} 0.42
 """
 
 
@@ -137,6 +149,21 @@ def test_parse_metrics():
     assert m["preemptions_total"] == 0.0
     assert abs(m["ttft_avg"] - 125.5 / 483.0) < 1e-3
     assert abs(m["e2e_avg"] - 9000.25 / 483.0) < 1e-3
+
+
+def test_parse_metrics_extended():
+    """新增常见指标：TPOT/排队/推理均值、平均输入/生成长度、完成请求、GPU 缓存。"""
+    m = parse_metrics(SAMPLE_METRICS)
+    assert abs(m["tpot_avg"] - 12.3 / 483.0) < 1e-3
+    assert abs(m["queue_avg"] - 30.25 / 483.0) < 1e-3
+    assert abs(m["infer_avg"] - 8000.5 / 483.0) < 1e-3
+    assert abs(m["req_prompt_avg"] - 74200000.0 / 483.0) < 1e-3
+    assert abs(m["req_gen_avg"] - 410000.0 / 483.0) < 1e-3
+    assert m["success_total"] == 481.0
+    assert m["gpu_cache_pct"] == 0.42
+    # 只有 sum 没有 count 的直方图不产生均值（不抛异常）
+    assert "tpot_avg" not in parse_metrics(
+        "vllm:time_per_output_token_seconds_sum{a=\"b\"} 1.0\n")
 
 
 def test_parse_metrics_empty():

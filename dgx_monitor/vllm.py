@@ -26,15 +26,41 @@ _GAUGE_KEYS = {
     "vllm:generation_tokens_total": "generation_tokens_total",
     "vllm:prefix_cache_queries_total": "prefix_queries_total",
     "vllm:prefix_cache_hits_total": "prefix_hits_total",
+    # 完成请求总数（counter，含正常结束与中途取消）
+    "vllm:request_success_total": "success_total",
 }
 _HISTOGRAM_SUM = {
     "vllm:time_to_first_token_seconds_sum": "ttft_sum",
     "vllm:e2e_request_latency_seconds_sum": "e2e_sum",
+    # 每输出 token 耗时（解码吞吐的反向指标，越小越好）
+    "vllm:time_per_output_token_seconds_sum": "tpot_sum",
+    # 请求排队 / 推理阶段耗时（不含排队）
+    "vllm:request_queue_time_seconds_sum": "queue_sum",
+    "vllm:request_inference_time_seconds_sum": "infer_sum",
+    # 每请求输入 / 生成 token 数（平均请求体量）
+    "vllm:request_prompt_tokens_sum": "req_prompt_sum",
+    "vllm:request_generation_tokens_sum": "req_gen_sum",
 }
 _HISTOGRAM_COUNT = {
     "vllm:time_to_first_token_seconds_count": "ttft_count",
     "vllm:e2e_request_latency_seconds_count": "e2e_count",
+    "vllm:time_per_output_token_seconds_count": "tpot_count",
+    "vllm:request_queue_time_seconds_count": "queue_count",
+    "vllm:request_inference_time_seconds_count": "infer_count",
+    "vllm:request_prompt_tokens_count": "req_prompt_count",
+    "vllm:request_generation_tokens_count": "req_gen_count",
 }
+
+# 直方图 (sum, count) -> 平均值键；count>0 时自动计算 sum/count
+_HISTOGRAM_AVG = [
+    ("ttft_sum", "ttft_count", "ttft_avg"),
+    ("e2e_sum", "e2e_count", "e2e_avg"),
+    ("tpot_sum", "tpot_count", "tpot_avg"),
+    ("queue_sum", "queue_count", "queue_avg"),
+    ("infer_sum", "infer_count", "infer_avg"),
+    ("req_prompt_sum", "req_prompt_count", "req_prompt_avg"),
+    ("req_gen_sum", "req_gen_count", "req_gen_avg"),
+]
 
 _LINE_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)\{?[^}]*\}?\s+([0-9.eE+-]+)$")
 
@@ -59,10 +85,9 @@ def parse_metrics(text: str) -> dict:
             out[_HISTOGRAM_SUM[name]] = fval
         elif name in _HISTOGRAM_COUNT:
             out[_HISTOGRAM_COUNT[name]] = fval
-    if out.get("ttft_count"):
-        out["ttft_avg"] = round(out["ttft_sum"] / out["ttft_count"], 4)
-    if out.get("e2e_count"):
-        out["e2e_avg"] = round(out["e2e_sum"] / out["e2e_count"], 4)
+    for sum_key, count_key, avg_key in _HISTOGRAM_AVG:
+        if out.get(count_key):
+            out[avg_key] = round(out[sum_key] / out[count_key], 4)
     # Prefix 缓存命中率（%）：hits / queries，来自两个单调计数器
     if out.get("prefix_queries_total"):
         out["prefix_hit_rate"] = round(

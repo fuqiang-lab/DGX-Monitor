@@ -159,3 +159,34 @@ def test_config_save_dashboard_empty_keeps_empty(flask_app):
     assert r.status_code == 200
     got = client.get("/api/config").get_json()
     assert got["dashboard"]["charts"] == []
+
+
+def test_api_config_vllm_metrics_default(flask_app):
+    """未配置 dashboard.vllm_metrics 时返回默认全部参数清单（向后兼容）。"""
+    data = flask_app.test_client().get("/api/config").get_json()
+    assert data["dashboard"]["vllm_metrics"] == app_mod.DEFAULT_VLLM_METRICS
+
+
+def test_config_save_vllm_metrics_subset(flask_app):
+    """保存用户勾选的 vLLM 参数子集，GET 回读一致且热应用落盘。"""
+    client = flask_app.test_client()
+    cur = client.get("/api/config").get_json()
+    cur["dashboard"] = {"charts": ["cpu"],
+                        "vllm_metrics": ["running", "genrate", "ttft"]}
+    r = client.put("/api/config", json=cur)
+    assert r.status_code == 200
+    got = client.get("/api/config").get_json()
+    assert got["dashboard"]["vllm_metrics"] == ["running", "genrate", "ttft"]
+    rt = app_mod.get_runtime()
+    assert rt.cfg["dashboard"]["vllm_metrics"] == ["running", "genrate", "ttft"]
+
+
+def test_config_save_vllm_metrics_empty_keeps_empty(flask_app):
+    """vLLM 参数全部取消勾选（空数组）应原样保存，不回退为默认全量。"""
+    client = flask_app.test_client()
+    cur = client.get("/api/config").get_json()
+    cur["dashboard"] = {"charts": ["cpu"], "vllm_metrics": []}
+    r = client.put("/api/config", json=cur)
+    assert r.status_code == 200
+    got = client.get("/api/config").get_json()
+    assert got["dashboard"]["vllm_metrics"] == []
