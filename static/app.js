@@ -245,6 +245,11 @@ function renderVllm(v, cfg) {
   $("vllm-genavg").textContent =
     (v.gen_avg_tps != null && !isNaN(v.gen_avg_tps))
       ? fmtCount(v.gen_avg_tps) + " tok/s" : "-";
+  // prefill 输入速率（后端按 prompt_tokens_total 差值计算）
+  $("vllm-prefill").textContent =
+    v.prefill_rate != null ? fmtCount(v.prefill_rate) + " tok/s" : "-";
+  $("vllm-kvcache").textContent = m.kv_cache_pct != null ? fmtCount(m.kv_cache_pct) + " %" : "-";
+  $("vllm-prefixh").textContent = m.prefix_hit_rate != null ? fmtCount(m.prefix_hit_rate) + " %" : "-";
   $("vllm-ttft").textContent = m.ttft_avg != null ? m.ttft_avg + " s" : "-";
   $("vllm-e2e").textContent = m.e2e_avg != null ? m.e2e_avg + " s" : "-";
   if (v.error && !v.reachable) $("vllm-ttft").textContent = "⚠ " + v.error;

@@ -26,6 +26,9 @@
     <div class="metric"><label>Prompt tokens</label><span id="vllm-prompt" data-tip="自 vLLM 启动以来的累计输入 token 数（counter：vllm:prompt_tokens_total）。仅在新请求 prefill 时增长，空闲或长生成阶段保持不变，vLLM 重启后清零">-</span></div>
     <div class="metric"><label>生成速率</label><span id="vllm-genrate" data-tip="瞬时生成速率（tok/s）＝相邻两次采样 generation_tokens_total 增量 ÷ 时间差">-</span></div>
     <div class="metric"><label>平均生成速率</label><span id="vllm-genavg" data-tip="自最近一次「重置统计数据」以来的平均生成速率（tok/s）＝累计生成量 ÷ 耗时，跟随重置按钮从 0 重新统计">-</span></div>
+    <div class="metric"><label>输入(prefill)速率</label><span id="vllm-prefill" data-tip="瞬时 prefill 输入速率（tok/s）＝相邻两次采样 prompt_tokens_total 增量 ÷ 时间差。注意含前缀缓存命中的 token；要排除缓存看真正 GPU prefill 需 local_compute 口径">-</span></div>
+    <div class="metric"><label>KV 占用</label><span id="vllm-kvcache" data-tip="KV 缓存占用百分比（gauge：vllm:kv_cache_usage_perc）。持续逼近 ~90% 会开始排队/抢占，需扩容或降并发">-</span></div>
+    <div class="metric"><label>Prefix 命中</label><span id="vllm-prefixh" data-tip="前缀缓存命中率（%）＝prefix_cache_hits_total ÷ prefix_cache_queries_total。命中率高说明重复共享前缀被复用，prefill 更省算力">-</span></div>
     <div class="metric"><label>TTFT 均值</label><span id="vllm-ttft" data-tip="首 token 延迟平均值（秒）＝time_to_first_token_seconds_sum ÷ count">-</span></div>
     <div class="metric"><label>E2E 均值</label><span id="vllm-e2e" data-tip="端到端请求延迟平均值（秒）＝e2e_request_latency_seconds_sum ÷ count">-</span></div>
   </div>

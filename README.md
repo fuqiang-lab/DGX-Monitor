@@ -7,7 +7,7 @@
 | 类别 | 内容 |
 |---|---|
 | 设备监控 | CPU/内存、GPU（温度/利用率/功耗/显存）、磁盘、网络速率（fabric 200GbE + WiFi）、硬件温度卡（CPU/GPU/SSD/网卡/WiFi，超阈值标红）、全量进程页（按设备动态分列，支持按 CPU/MEM 排序） |
-| vLLM 监控 | `/health` 状态、版本、运行/等待请求数、prompt/generation tokens 与速率、TTFT/E2E 延迟、容器状态、实时日志 |
+| vLLM 监控 | `/health` 状态、版本、运行/等待请求数、prompt tokens 累计、生成/输入(prefill)速率、KV 占用、Prefix 缓存命中率、TTFT/E2E 延迟、容器状态、实时日志 |
 | 实时图表 | CPU/GPU 利用率、内存/硬盘使用率、GPU 功耗、fabric 与有线/WiFi 网络吞吐、设备温度、vLLM 请求数与 **Token 生成速率**（tok/s）等曲线；设置页可勾选仪表盘显示哪些图表 |
 | 设备控制 | 一键关机/一键重启（先停 vLLM → 按 worker→head 顺序）、各设备单独重启/关机（需设备端电源免密 sudo） |
 | vLLM 控制 | 启动/重启/停止（head 机 `systemctl dspark-vllm.service`，冷启动约 8-10 分钟，后台任务显示进度） |

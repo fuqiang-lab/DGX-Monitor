@@ -39,7 +39,8 @@ class MetricsStore:
 # 动态前缀指标由 app._is_known_metric 另行放行：net_*、disk_pct_*
 KNOWN_METRICS = {
     "cpu_pct", "gpu_util", "gpu_temp", "gpu_power", "cpu_temp", "mem_pct",
-    "vllm_running", "vllm_waiting", "gen_rate",
+    "vllm_running", "vllm_waiting", "gen_rate", "prefill_rate",
+    "vllm_kv_cache", "vllm_prefix_hit", "vllm_ttft",
 }
 
 

@@ -19,10 +19,13 @@ _GAUGE_KEYS = {
     "vllm:num_requests_waiting": "waiting",
     "vllm:num_requests_swapped": "swapped",
     "vllm:gpu_cache_usage_perc": "gpu_cache_pct",
+    "vllm:kv_cache_usage_perc": "kv_cache_pct",
     "vllm:cpu_cache_usage_perc": "cpu_cache_pct",
     "vllm:num_preemptions_total": "preemptions_total",
     "vllm:prompt_tokens_total": "prompt_tokens_total",
     "vllm:generation_tokens_total": "generation_tokens_total",
+    "vllm:prefix_cache_queries_total": "prefix_queries_total",
+    "vllm:prefix_cache_hits_total": "prefix_hits_total",
 }
 _HISTOGRAM_SUM = {
     "vllm:time_to_first_token_seconds_sum": "ttft_sum",
@@ -60,6 +63,10 @@ def parse_metrics(text: str) -> dict:
         out["ttft_avg"] = round(out["ttft_sum"] / out["ttft_count"], 4)
     if out.get("e2e_count"):
         out["e2e_avg"] = round(out["e2e_sum"] / out["e2e_count"], 4)
+    # Prefix 缓存命中率（%）：hits / queries，来自两个单调计数器
+    if out.get("prefix_queries_total"):
+        out["prefix_hit_rate"] = round(
+            out["prefix_hits_total"] / out["prefix_queries_total"] * 100, 1)
     return out
 
 

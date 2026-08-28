@@ -265,6 +265,18 @@ def _tick() -> None:
                 gen_rate = round(dg / ddt, 2)
         ts["prev_gen"] = gen_total
         ts["prev_ts"] = now_t
+        # prefill 输入速率（tok/s）：相邻两次采样 prompt_tokens_total 增量 / 时间差
+        # 语义：含前缀缓存命中在内的总输入 token 流速（真正 GPU prefill 口径见 local_compute）
+        prev_prompt = ts.get("prev_prompt")
+        prefill_rate = None
+        prompt_total = m.get("prompt_tokens_total")
+        if prompt_total is not None and prev_prompt is not None and prev_ts is not None:
+            dp = prompt_total - prev_prompt
+            dpt = now_t - prev_ts
+            if dp >= 0 and dpt > 0:
+                prefill_rate = round(dp / dpt, 2)
+        ts["prev_prompt"] = prompt_total
+        vstatus["prefill_rate"] = prefill_rate
         vstatus["gen_total"] = gen_dn
         vstatus["gen_avg_tps"] = gen_avg
         vstatus["gen_rate"] = gen_rate
@@ -274,9 +286,17 @@ def _tick() -> None:
         store.append(head_id, "vllm_running", m.get("running"))
         store.append(head_id, "vllm_waiting", m.get("waiting"))
         store.append(head_id, "gen_rate", gen_rate)
+        store.append(head_id, "prefill_rate", prefill_rate)
+        store.append(head_id, "vllm_kv_cache", m.get("kv_cache_pct"))
+        store.append(head_id, "vllm_prefix_hit", m.get("prefix_hit_rate"))
+        store.append(head_id, "vllm_ttft", m.get("ttft_avg"))
         rt.persist.append(head_id, "vllm_running", m.get("running"))
         rt.persist.append(head_id, "vllm_waiting", m.get("waiting"))
         rt.persist.append(head_id, "gen_rate", gen_rate)
+        rt.persist.append(head_id, "prefill_rate", prefill_rate)
+        rt.persist.append(head_id, "vllm_kv_cache", m.get("kv_cache_pct"))
+        rt.persist.append(head_id, "vllm_prefix_hit", m.get("prefix_hit_rate"))
+        rt.persist.append(head_id, "vllm_ttft", m.get("ttft_avg"))
 
     # 低频刷新电源权限（每 30s；首次立即检测）
     now_t = time.time()
