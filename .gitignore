@@ -13,3 +13,6 @@ data/
 *.db
 *.db-wal
 *.db-shm
+
+# WorkBuddy 本地助手数据（记忆/日志），不入库
+.workbuddy/
