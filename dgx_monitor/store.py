@@ -62,7 +62,16 @@ class SQLiteStore:
         self._lock = threading.Lock()
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        # 写入被其他连接短暂占用时最多等待 10s，降低 'database is locked' 上抛概率
+        self._conn.execute("PRAGMA busy_timeout=10000")
+        # 注意：不使用 WAL 模式（PRAGMA journal_mode=WAL）。本应用在 Windows 上
+        # 通过 Docker bind mount 把 data/ 挂载到 NTFS 文件系统，WAL 依赖 -shm
+        # 共享内存与跨进程文件锁，在 NTFS 挂载上会残留不可释放的写锁，导致
+        # 后续写入抛出 'database is locked'。SQLite 默认的 rollback journal
+        # 模式不依赖 shm 锁，对单采集进程足够可靠。
+        self._conn.execute(
+            "PRAGMA journal_mode=DELETE"
+        )
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS metrics ("
             " ts INTEGER NOT NULL,"

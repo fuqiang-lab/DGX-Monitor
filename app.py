@@ -208,6 +208,7 @@ def _tick() -> None:
             cpu = data.get("cpu", {})
             gpu = data.get("gpu", {})
             mem = data.get("mem", {})
+            # 内存 store（实时图表）：可靠性高，写失败仅影响本设备，不中断循环
             store.append(did, "cpu_pct", cpu.get("pct"))
             store.append(did, "gpu_util", gpu.get("util"))
             store.append(did, "gpu_temp", gpu.get("temp"))
@@ -223,21 +224,27 @@ def _tick() -> None:
                 store.append(did, f"net_tx_{iface}", rates.get("tx_bps"))
             for disk in data.get("disk", []):
                 _append_disk(store, did, disk)
-            # 持久化：全部指标落盘到 SQLite，供后期分析
-            cpa = rt.persist
-            cpa.append(did, "cpu_pct", cpu.get("pct"))
-            cpa.append(did, "gpu_util", gpu.get("util"))
-            cpa.append(did, "gpu_temp", gpu.get("temp"))
-            cpa.append(did, "gpu_power", gpu.get("power"))
-            if acpitz:
-                cpa.append(did, "cpu_temp", max(acpitz))
-            if mem.get("total"):
-                cpa.append(did, "mem_pct", round(mem["used"] / mem["total"] * 100, 1))
-            for iface, rates in data.get("net_rate", {}).items():
-                cpa.append(did, f"net_rx_{iface}", rates.get("rx_bps"))
-                cpa.append(did, f"net_tx_{iface}", rates.get("tx_bps"))
-            for disk in data.get("disk", []):
-                _append_disk(cpa, did, disk)
+            # 持久化到 SQLite：可能因文件锁/IO 等问题失败（如跨 Docker 挂载的
+            # 'database is locked'）。必须 per-device 隔离：写第一台失败不能
+            # 中断整个 for 循环，否则会连累后续所有设备都不被采集（表现为其他
+            # 设备永远显示离线）。SQLite 写入线程通过内部锁串行化。
+            try:
+                cpa = rt.persist
+                cpa.append(did, "cpu_pct", cpu.get("pct"))
+                cpa.append(did, "gpu_util", gpu.get("util"))
+                cpa.append(did, "gpu_temp", gpu.get("temp"))
+                cpa.append(did, "gpu_power", gpu.get("power"))
+                if acpitz:
+                    cpa.append(did, "cpu_temp", max(acpitz))
+                if mem.get("total"):
+                    cpa.append(did, "mem_pct", round(mem["used"] / mem["total"] * 100, 1))
+                for iface, rates in data.get("net_rate", {}).items():
+                    cpa.append(did, f"net_rx_{iface}", rates.get("rx_bps"))
+                    cpa.append(did, f"net_tx_{iface}", rates.get("tx_bps"))
+                for disk in data.get("disk", []):
+                    _append_disk(cpa, did, disk)
+            except Exception:  # noqa: BLE001 - 持久化失败不中断采集循环
+                pass
     except Exception:  # noqa: BLE001 - 单轮采集异常不退出
         pass
 
