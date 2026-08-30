@@ -14,6 +14,8 @@ services:
       - ./config.json:/app/config.json
       # SQLite 历史数据持久化到宿主机
       - ./data:/app/data
+      # static/ 前端文件只读挂载：改前端无需重建镜像，刷新即生效
+      - ./static:/app/static:ro
       # SSH 密钥/known_hosts（Windows 挂载默认 777，entrypoint 会修正权限）
       - ${HOME}/.ssh:/host-ssh:ro
       # NVIDIA Sync 生成的 SSH 别名配置（DGX-Spark0x，含 nvsync.key），entrypoint 合并进容器 ssh config

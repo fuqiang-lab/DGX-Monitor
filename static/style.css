@@ -55,9 +55,22 @@ header h1 { font-size: 20px; }
 /* 数值默认按内容撑开，仅超长文本（如错误提示）才在框内换行 */
 .vllm-grid .metric span { overflow-wrap: anywhere; }
 /* 模型 / 版本：同样按内容自适应（模型名长则宽，版本号短则窄） */
+.vllm-toprow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.vllm-toprow .actions {
+  margin-top: 0;
+  justify-content: flex-start;
+}
 .vllm-info {
   display: flex; flex-wrap: wrap;
-  gap: 8px; margin-bottom: 12px;
+  gap: 8px;
+  margin-left: auto;
 }
 .vllm-info .metric {
   flex: 0 1 auto;
