@@ -13,6 +13,7 @@ from collections import deque
 from .collector import DeviceCollector
 from .store import MetricsStore, SQLiteStore
 from .control import TaskManager
+from .fanboard import FanboardReporter
 
 
 class Runtime:
@@ -30,6 +31,7 @@ class Runtime:
         self._ssb = None
         self.collectors = self._init_collectors(cfg)
         self.last_power_check = 0.0
+        self.fanboard = FanboardReporter(cfg, self.state)
 
     def _init_collectors(self, cfg) -> dict:
         ssh_cfg = cfg.get("ssh", {})
@@ -66,6 +68,12 @@ class Runtime:
 
     def reload(self, new_cfg: dict) -> None:
         """热应用新配置：重建 state/collectors，generation+1。"""
+        # 关闭旧 FanBoard 上报连接，随新 config 重建
+        try:
+            if getattr(self, "fanboard", None) is not None:
+                self.fanboard.close()
+        except Exception:  # noqa: BLE001 - 关闭失败不影响热应用
+            pass
         new_state = self._init_state(new_cfg)
         new_collectors = self._init_collectors(new_cfg)
         self.cfg = new_cfg
@@ -76,6 +84,7 @@ class Runtime:
         self.persist.retention_days = int(
             new_cfg.get("storage", {}).get("retention_days", 0) or 0)
         self.last_power_check = 0.0
+        self.fanboard = FanboardReporter(new_cfg, self.state)
         self.generation += 1
 
 

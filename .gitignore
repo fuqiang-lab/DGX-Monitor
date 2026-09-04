@@ -16,3 +16,10 @@ data/
 
 # WorkBuddy 本地助手数据（记忆/日志），不入库
 .workbuddy/
+
+# 调试/取证类临时产物（串口日志、控制台嗅探、诊断 JSON 等），不入库
+fan_cap*.log
+*.cap.log
+spark02-log.txt
+控制台结果.txt
+诊断json.txt

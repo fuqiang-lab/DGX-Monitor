@@ -99,6 +99,24 @@
         </div>
       </div>
 
+      <div class="pc-group">
+        <div class="pc-group-title">🌬 FanBoard 风扇控制
+          <span id="fanboard-state" class="muted"></span>
+        </div>
+        <div class="pc-actions">
+          <button id="fan-mode-auto" class="btn" title="切回主板内置温控（自动转速）">🌡 自动温控</button>
+          <button id="fan-mode-manual" class="btn warn" title="切手动并应用下方风速">🎚 手动</button>
+        </div>
+        <div class="pc-fan-wrap" id="fan-manual" style="display:none">
+          <label class="pc-fan-label">风速
+            <input id="fan-speed" type="range" min="0" max="100" value="60" step="5">
+            <span id="fan-speed-val" class="muted">60%</span>
+          </label>
+          <button id="fan-apply" class="btn ok" title="下发指定风速到主板">应用风速</button>
+        </div>
+        <div class="pc-note muted" id="fanboard-note"></div>
+      </div>
+
       <div id="pc-devices" class="pc-devices"></div>
     </div>
   </details>

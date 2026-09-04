@@ -44,6 +44,28 @@
       "password": ""
     }
   ],
+  "fanboard": {
+    "enabled": true,
+    "base_url": "http://fanboard-cdb4.local",
+    "fan_id": "fan1",
+    "timeout": 8,
+    "poll_interval_s": 3,
+    "device_map": {
+      "node01": "A",
+      "node02": "B"
+    },
+    "thermal_defaults": {
+      "control_sources": { "core": true, "ds1": true },
+      "weights": { "core": 60, "ds1": 40 },
+      "curves": {
+        "fan1": [
+          { "temp": 40, "duty": 30 },
+          { "temp": 50, "duty": 60 },
+          { "temp": 60, "duty": 100 }
+        ]
+      }
+    }
+  },
   "vllm": {
     "api_base": "http://192.168.1.101:8888",
     "api_key": "YOUR_API_KEY",

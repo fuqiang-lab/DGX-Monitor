@@ -563,6 +563,7 @@ async function poll() {
     renderVllm(data.vllm, window.__cfg || {});
     renderTasks(data.tasks);
     refreshCharts();
+    refreshFanState();
   } catch (e) {
     $("refresh-time").textContent = "⚠ 连接后端失败: " + e.message;
   }
@@ -687,6 +688,89 @@ async function postAction(url, okMsg) {
   setTimeout(poll, 500);
 }
 
+/* ---------- FanBoard 风扇控制 ---------- */
+function setFanManualVisible(show) {
+  $("fan-manual").style.display = show ? "block" : "none";
+}
+
+async function refreshFanState() {
+  const r = await apiFetch("/api/fanboard/fan").catch(() => null);
+  if (!r || !r.ok) return;
+  const st = await r.json().catch(() => null);
+  if (!st) return;
+  const stateEl = $("fanboard-state");
+  const noteEl = $("fanboard-note");
+  if (!st.commandable) {
+    stateEl.textContent = "（未配置 USB 通道）";
+    noteEl.textContent = "需在 config 配置 fanboard.usb_host 并部署头机 USB 写手代理后可用。";
+    $("fan-mode-auto").disabled = true;
+    $("fan-mode-manual").disabled = true;
+    $("fan-apply").disabled = true;
+    setFanManualVisible(false);
+    return;
+  }
+  $("fan-mode-auto").disabled = false;
+  $("fan-mode-manual").disabled = false;
+  $("fan-apply").disabled = false;
+  let modeTxt = st.mode === "manual" ? ("手动 · 风速 " + (st.speed != null ? st.speed + "%" : "?"))
+    : st.mode === "auto" ? "自动温控" : "未知";
+  stateEl.textContent = "当前: " + modeTxt;
+  if (st.mode === "manual" && st.speed != null) {
+    $("fan-speed").value = st.speed;
+    $("fan-speed-val").textContent = st.speed + "%";
+    setFanManualVisible(true);
+  }
+  if (st.commandable && st.mode !== "manual") setFanManualVisible(false);
+}
+
+function postFanAction(mode, value) {
+  const payload = { mode };
+  if (mode === "manual") {
+    const v = parseInt(value != null ? value : $("fan-speed").value, 10);
+    if (isNaN(v)) v = 60;
+    payload.value = Math.max(0, Math.min(100, v));
+  }
+  (async () => {
+    const r = await apiFetch("/api/fanboard/fan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok) {
+      showModal("操作成功",
+        (mode === "manual" ? ("已下发手动风速 " + payload.value + "%") : "已切换自动温控（主板内置）")
+        + (data.task_id ? "\n任务 ID: " + data.task_id + "\n可在「最近任务」中查看进度。" : ""));
+    } else {
+      showModal("操作失败", data.error || ("HTTP " + r.status));
+    }
+    setTimeout(refreshFanState, 500);
+  })();
+}
+
+function bindFanControl() {
+  const speed = $("fan-speed");
+  speed.addEventListener("input", () => {
+    $("fan-speed-val").textContent = speed.value + "%";
+  });
+  $("fan-mode-auto").addEventListener("click", () => {
+    askConfirm("切换自动温控",
+      "将让 FanBoard 主板恢复内置温控，由主板按温度自动调速（之前手动设置的风速将失效）。确认执行？",
+      () => postFanAction("auto"));
+  });
+  $("fan-mode-manual").addEventListener("click", () => {
+    setFanManualVisible(true);
+    askConfirm("切换手动模式",
+      "将由 dgx-monitor 固定风扇风速" + $("fan-speed").value + "%。确认执行？",
+      () => postFanAction("manual"));
+  });
+  $("fan-apply").addEventListener("click", () => {
+    askConfirm("应用风速",
+      "将把 FanBoard 风扇风速设置为 " + $("fan-speed").value + "%。确认下发？",
+      () => postFanAction("manual"));
+  });
+}
+
 function bindActions(cfg) {
   document.querySelectorAll("[data-vllm]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -739,6 +823,7 @@ function bindActions(cfg) {
   });
   $("modal").addEventListener("click", (e) => { if (e.target === $("modal")) $("modal").classList.add("hidden"); });
   $("confirm").addEventListener("click", (e) => { if (e.target === $("confirm")) $("confirm").classList.add("hidden"); });
+  bindFanControl();
   window.addEventListener("resize", () => Object.values(charts).forEach((c) => c.resize()));
 }
 

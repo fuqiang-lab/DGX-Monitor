@@ -1,0 +1,19 @@
+[Unit]
+Description=FanBoard USB Writer Agent (TCP -> USB serial)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+# 若脚本不在该路径请调整；也可追加 --device /dev/ttyACM0 固定指定口
+ExecStart=/usr/bin/python3 /opt/fanboard/fanboard-usb-agent.py --bind 0.0.0.0 --port 8097
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+Nice=10
+IOWeight=10
+# 基础沙箱加固：脚本需访问 /dev/ttyACM* 与 /sys，故不开 ProtectSystem=full
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

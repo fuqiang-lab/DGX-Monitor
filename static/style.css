@@ -192,6 +192,15 @@ footer { text-align: center; margin: 20px 0 10px; font-size: 12px; }
 }
 .pc-group-title .muted { font-weight: 400; font-size: 12px; margin-left: 6px; }
 .pc-actions .btn.ok { border-color: var(--ok); color: var(--ok); }
+.pc-actions .btn:disabled { opacity: .45; cursor: not-allowed; }
+.pc-fan-wrap {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  margin: 4px 0 8px; padding: 8px 12px;
+  background: #131b2b; border: 1px solid var(--card-border); border-radius: 8px;
+}
+.pc-fan-label { display: inline-flex; align-items: center; gap: 10px; font-size: 13.5px; }
+.pc-fan-label input[type=range] { width: 220px; }
+#fanboard-state { font-weight: 400; }
 .pc-devices { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 @media (max-width: 1000px) { .pc-devices { grid-template-columns: 1fr; } }
 .pc-device {

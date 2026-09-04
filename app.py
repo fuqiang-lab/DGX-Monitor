@@ -120,6 +120,9 @@ def _public_config(cfg: dict) -> dict:
     vllm_view["_has_api_key"] = bool(vllm.get("api_key"))
     ssh_keys = ("connect_timeout", "command_timeout", "batch_mode")
     ssh = cfg.get("ssh") or {}
+    fanboard_keys = ("enabled", "base_url", "fan_id", "timeout", "poll_interval_s",
+                     "device_map", "thermal_defaults")
+    fanboard = cfg.get("fanboard") or {}
     return {
         "listen": cfg.get("listen", {"host": "127.0.0.1", "port": 5000}),
         "auth": {"token_configured": bool(_auth_token(cfg))},
@@ -132,6 +135,7 @@ def _public_config(cfg: dict) -> dict:
                       "vllm_metrics": _vllm_metrics(cfg)},
         "devices": devices,
         "vllm": vllm_view,
+        "fanboard": {k: fanboard.get(k) for k in fanboard_keys},
     }
 
 
@@ -338,6 +342,21 @@ def _tick() -> None:
                 if dev_cfg["id"] in state["devices"]:
                     state["devices"][dev_cfg["id"]]["power_auth"] = ok
 
+    # FanBoard：HTTP 方案，按 poll_interval_s 节流刷新板子实时状态缓存，
+    # 让「风扇状态」即使在被查询前也已就绪；失败静默降级，绝不中断采集循环。
+    try:
+        fb = rt.fanboard
+        if fb.enabled and fb.base_url:
+            poll = fb.poll_interval_s
+            if now_t - getattr(rt, "_fanboard_last_poll", 0.0) >= poll:
+                try:
+                    fb.fetch_realtime()
+                except Exception:  # noqa: BLE001
+                    pass
+                setattr(rt, "_fanboard_last_poll", now_t)
+    except Exception:  # noqa: BLE001 - 上报故障不阻塞采集
+        pass
+
 
 def _collect_loop() -> None:
     while True:
@@ -457,6 +476,79 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
             task_list = rt.tasks.list()
         return jsonify({"devices": snapshot["devices"], "vllm": snapshot["vllm"],
                         "tasks": task_list, "started": snapshot["started"]})
+
+    @app.get("/api/fanboard/status")
+    def api_fanboard_status():
+        """FanBoard 主板 WiFi HTTP 轮询端点。
+
+        返回与独立部署脚本兼容的主板协议聚合 JSON
+        （{"type":"hosts","hosts":[{host,ip,cpu,gpu,mem,power,gpu_temp,...},...]}），
+        数据来自当前 Runtime 的 state（单一数据源）。主板配网页「绑定主机 IP」
+        填本服务的局域网地址即可自动轮询。
+        """
+        rt = get_runtime()
+        if rt is None:
+            return jsonify({"error": "服务未就绪"}), 503
+        # 直接解析 JSON 字符串，保证 HTTP/HTTP 通道与 USB 推送的消息完全一致
+        try:
+            obj = json.loads(rt.fanboard.build_message())
+        except Exception:  # noqa: BLE001
+            return jsonify({"type": "hosts", "hosts": []})
+        return jsonify(obj)
+
+    @app.get("/api/fanboard/fan")
+    def api_fanboard_fan_state():
+        """读取 FanBoard 风扇当前运行状态（模式/风速/是否可下发）。"""
+        rt = get_runtime()
+        if rt is None:
+            return jsonify({"error": "服务未就绪"}), 503
+        return jsonify(rt.fanboard.fan_state())
+
+    @app.post("/api/fanboard/fan")
+    def api_fanboard_fan():
+        """手动控制 FanBoard 风扇转速（真实下发，需二次确认）。
+
+        请求体: {"mode":"manual"|"auto", "value":0-100}
+          - "auto"   切回主板内置温控（自动转速）。
+          - "manual" 切手动并设置固定风速 value（百分比 0-100）。
+        通过 head 机 USB 写手代理下发到主板；在后台任务中执行并记录进度。
+        """
+        rt = get_runtime()
+        if rt is None:
+            return jsonify({"error": "服务未就绪"}), 503
+        body = request.get_json(silent=True) or {}
+        mode = (body.get("mode") or "").strip().lower()
+        value = body.get("value")
+        if mode not in ("auto", "manual"):
+            return jsonify({"error": "mode 必须为 auto 或 manual"}), 400
+
+        # 先解析并校验手动风速（避免把坏值传进后台任务）
+        speed_int = None
+        if mode == "manual":
+            try:
+                speed_int = int(value)
+            except (TypeError, ValueError):
+                speed_int = -1
+            if not (0 <= speed_int <= 100):
+                return jsonify({"error": "value 需在 0-100 之间的整数"}), 400
+
+        # 采纳前做一次配置/通道校验，快速给出 4xx，避免空跑后台任务
+        from dgx_monitor.fanboard import FanboardError
+        if not (rt.fanboard.enabled and rt.fanboard.base_url):
+            return jsonify({"error": "未配置 FanBoard 地址（fanboard.base_url）"}), 400
+
+        label = "自动温控" if mode == "auto" else f"手动 {speed_int}%"
+
+        def _run() -> str:
+            try:
+                res = rt.fanboard.set_fan_mode_http(mode, speed_int if mode == "manual" else None)
+                return (f"已切换 FanBoard 风扇为{label}"
+                        + (f"，风速 {res['speed']}%" if res.get("speed") is not None else ""))
+            except FanboardError as e:
+                raise RuntimeError(str(e))
+
+        tid = rt.tasks.start("fanboard:fan", f"风扇{label}", _run)
+        return jsonify({"task_id": tid})
 
     @app.get("/api/history/<device_id>/<metric>")
     def api_history(device_id: str, metric: str):

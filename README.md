@@ -11,6 +11,7 @@
 | 实时图表 | CPU/GPU 利用率、内存/硬盘使用率、GPU 功耗、fabric 与有线/WiFi 网络吞吐、设备温度、vLLM 请求数与 **Token 生成速率**（tok/s）等曲线；设置页可勾选仪表盘显示哪些图表 |
 | 设备控制 | 一键关机/一键重启（先停 vLLM → 按 worker→head 顺序）、各设备单独重启/关机（需设备端电源免密 sudo） |
 | vLLM 控制 | 启动/重启/停止（head 机 `systemctl dspark-vllm.service`，冷启动约 8-10 分钟，后台任务显示进度） |
+| FanBoard 风扇控制 | 直接调用板子局域网 HTTP API 下发**手动调速/自动温控**、读取实时风扇状态；并可把 A/B 状态经 `/api/fanboard/status` 供给板子轮询 |
 | 配置 | 内置配置页 `/settings`：运行时编辑主机地址/SSH 用户名密码/vLLM/图表显示等，保存后**热应用**（免重启） |
 
 ![系统截图](系统截图.jpeg)
@@ -97,6 +98,7 @@ docker compose ps               # 状态（含 HEALTHCHECK）
 | `collect_interval` / `history_points` | 采集间隔（秒）/ 历史点数 |
 | `dashboard.charts` | 仪表盘显示的图表 id 列表（缺省全部）。在设置页「📊 图表显示」勾选，保存后立即生效 |
 | `devices[i]` | 每台设备（**可配置任意数量**）：`id`/`name`/`role`(head/worker)/`host`(IP)/`port`/`user`/`password`（留空=密钥免密）/`alias`(免密回退别名) |
+| `fanboard` | FanBoard 上报与控制（可选）：`enabled`/`base_url`(板子 HTTP 地址，默认 `http://fanboard-cdb4.local`)/`fan_id`(实际风扇，默认 fan1)/`timeout`/`poll_interval_s`/`device_map`(A/B 映射)/`thermal_defaults`(调速默认载荷) |
 | `vllm.api_base` | vLLM API 地址（head 机局域网 IP） |
 | `vllm.api_key` | API Key（/v1/* 鉴权，健康检查免鉴权） |
 | `vllm.service` | systemd 服务名（必须带 `.service` 后缀，sudoers 精确匹配） |
@@ -155,6 +157,71 @@ docker compose ps               # 状态（含 HEALTHCHECK）
   设置页保存配置（热应用）不会清空。
 - 设备卡片「🔍 进程」按钮：新窗口按设备动态分列查看各设备全部进程，点 CPU%/MEM% 表头排序。
 
+## FanBoard 风扇控制板（HTTP 方案①）
+
+FanBoard 板子已连入局域网，自带 **HTTP API**（无鉴权），基础地址用 mDNS 域名
+`http://fanboard-cdb4.local`（解析到板子 IP，如 192.168.0.101）。dgx-monitor
+**直接调用板子 HTTP API** 下发风扇调速、读取实时状态；上报仍可经
+`/api/fanboard/status` 被板子轮询。
+
+> 2025 实测确立的调速协议（来自控制页 XHR + 直连验证，非猜测）：
+> 调速 = `PUT /api/config/thermal`（草稿）→ `POST /api/actions/apply`（应用）。
+
+### 调速（已实测，硬件生效）
+
+`POST /api/fanboard/fan`（`{"mode":"manual"|"auto","value":0-100}`）→ 后台任务 →
+调用板子 HTTP API。状态读取：`GET /api/fanboard/fan`（读板子 `/api/realtime` 实测值）。
+
+- **手动 manual**：`PUT /api/config/thermal` body 含
+  `"fan_mode":"manual","manual_duty":{"fan1":N}`（N=0-100，只写实际接的风扇）。
+- **自动 auto**：`PUT ...` body 为 `"fan_mode":"auto"`（切回主板温控）。
+
+每次 `PUT` 都按 `thermal_defaults` 带上完整默认块（control_sources/weights/curves）。
+
+### `fanboard` 配置节
+
+```json
+"fanboard": {
+  "enabled": true,
+  "base_url": "http://fanboard-cdb4.local",  // 板子 HTTP 地址（mDNS，勿改 IP）
+  "fan_id": "fan1",                          // 实际接的风扇（fan1/fan2/fan3）
+  "timeout": 8,
+  "poll_interval_s": 3,                      // 后台刷新实时状态间隔
+  "device_map": {"spark01": "A", "spark02": "B"},
+  "thermal_defaults": {
+    "control_sources": {"core": true, "ds1": true},
+    "weights": {"core": 60, "ds1": 40},
+    "curves": {
+      "fan1": [ {"temp": 40, "duty": 30}, {"temp": 50, "duty": 60}, {"temp": 60, "duty": 100} ]
+    }
+  }
+}
+```
+
+前端：设备控制卡 →「🌬 FanBoard 风扇控制」面板（自动温控 / 手动滑动风速 + 应用，均有二次确认）。
+
+### 板子 HTTP API（已实测，无鉴权）
+
+| 端点 | 说明 |
+|---|---|
+| `PUT /api/config/thermal` | 写入温控草稿（mode/手动 duty/曲线） |
+| `POST /api/actions/apply` | 应用保存（`{"sections":["thermal"]}`） |
+| `GET /api/realtime` | 实时诊断（含 `fans[].mode/duty`、`hosts[]`） |
+| `GET /api/config/network` | WiFi / mDNS 配置 |
+| `GET /api/network/status` | 连接状态 / IP / hosts_bound |
+| `GET /api/config/hosts` | 板子去拉 DGX 状态的配置（host_a/host_b address/port/path） |
+
+### 上报（A/B 主机状态给板子）
+
+板子按其 `/api/config/hosts` 里配置的 `host_a/host_b` 地址去拉取 DGX 状态（默认
+`path=/api/status`）。dgx-monitor 提供 `/api/fanboard/status`，返回与
+`fanboard_agent.py` 兼容的 `{"type":"hosts","hosts":[...]}`。要让板子展示 A/B，
+把板子配置里的 `host_a.address` 填成 dgx-monitor 服务地址并匹配其 path。
+
+> ⚠️ **注意**：板子的 mDNS 域名只能在能解析 `.local`（mDNS）的环境访问。
+> 若 dgx-monitor 与板子不同网段/无法解析，可用 `base_url` 配成板子实际 IP
+> （如 `http://192.168.0.101`）；本项目按需求默认用域名 `http://fanboard-cdb4.local`。
+
 ## 测试
 
 ```bash
@@ -179,6 +246,7 @@ dgx-monitor/
 │   ├── collector.py          # 设备指标采集与解析（含硬件温度）
 │   ├── vllm.py               # vLLM /health /metrics 监控（局域网直连 + SSH 兜底）
 │   ├── control.py            # 电源/vLLM 控制（后台任务）
+│   ├── fanboard.py           # FanBoard 聚合上报 + 风扇调速（HTTP + TCP 双通道）
 │   └── store.py              # 历史指标环形缓冲
 ├── static/                   # 前端（原生 JS + 本地化 ECharts）
 │   ├── index.html            # 仪表盘主页
@@ -186,5 +254,8 @@ dgx-monitor/
 │   ├── settings.html/.js     # 配置页（编辑并热应用，含图表显示选项）
 │   └── processes.html/.js    # 全量进程并排页（可排序）
 ├── scripts/setup-dgx-power.sh
+├── scripts/fanboard-serial-capture.py  # FanBoard 串口离线抓帧探测（选装，root）
+├── scripts/fanboard-web-sniffer.js     # 配网页 XHR/fetch/WS 嗅探（选装，DevTools 粘贴）
+├── scripts/fanboard-protocol-probe-checklist.md # 探测协议的操作清单
 └── tests/                    # pytest 单测
 ```
