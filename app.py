@@ -15,12 +15,16 @@ import os
 import secrets
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from flask import Flask, jsonify, request, send_from_directory
 
 from dgx_monitor.collector import fetch_all_processes
-from dgx_monitor.control import check_power_auth, device_power, vllm_control
+from dgx_monitor.control import (
+    check_power_auth, device_power,
+    vllm_control, vllm_status, vllm_switch,
+)
 from dgx_monitor.runtime import Runtime, get_runtime, set_runtime
 from dgx_monitor.store import KNOWN_METRICS
 from dgx_monitor import vllm as vllm_mod
@@ -114,9 +118,17 @@ def _public_config(cfg: dict) -> dict:
         dd["_has_password"] = bool(d.get("password"))
         dd["_has_key_file"] = bool(d.get("key_file"))
         devices.append(dd)
-    vllm_keys = ("api_base", "model", "service", "head_device", "container_name")
+    vllm_keys = ("api_base", "model", "service", "head_device", "container_name",
+                 "default_service", "services", "unit_pattern")
     vllm = cfg.get("vllm") or {}
     vllm_view = {k: vllm.get(k) for k in vllm_keys}
+    # 服务表脱敏：仅返回公开展示字段（无敏感项，但统一保留 id/label 等）
+    if isinstance(vllm_view.get("services"), list):
+        vllm_view["services"] = [
+            {k: s.get(k) for k in
+             ("id", "label", "service", "container_name", "model", "description", "default")}
+            for s in vllm_view["services"]
+        ]
     vllm_view["_has_api_key"] = bool(vllm.get("api_key"))
     ssh_keys = ("connect_timeout", "command_timeout", "batch_mode")
     ssh = cfg.get("ssh") or {}
@@ -148,6 +160,11 @@ def _strip_derived(cfg: dict) -> None:
     if isinstance(vllm, dict):
         for k in [k for k in vllm if k.startswith("_")]:
             del vllm[k]
+        if isinstance(vllm.get("services"), list):
+            for s in vllm["services"]:
+                if isinstance(s, dict):
+                    for k in [k for k in s if k.startswith("_")]:
+                        del s[k]
     auth = cfg.get("auth")
     if isinstance(auth, dict) and "token_configured" in auth:
         del auth["token_configured"]
@@ -166,14 +183,25 @@ def _keep_secrets(old_cfg: dict, new_cfg: dict) -> None:
             d["key_file"] = old["key_file"]
     nv = new_cfg.get("vllm")
     ov = old_cfg.get("vllm")
-    if isinstance(nv, dict) and isinstance(ov, dict) and not nv.get("api_key") and ov.get("api_key"):
-        nv["api_key"] = ov["api_key"]
+    if isinstance(nv, dict) and isinstance(ov, dict):
+        if not nv.get("api_key") and ov.get("api_key"):
+            nv["api_key"] = ov["api_key"]
+        # 服务表为「可选覆盖层」（label/描述/容器名），设置页不再编辑：
+        # 保存设置时若未提交 services 则沿用旧值，避免误删
+        if "services" not in nv and isinstance(ov.get("services"), list):
+            nv["services"] = ov["services"]
     # auth.token 不在设置页表单内：未提交新 token 时保留旧值，避免被清空
     if not _auth_token(new_cfg) and _auth_token(old_cfg):
         new_cfg["auth"] = old_cfg.get("auth", {})
     # listen 由 config.json/启动参数管理，设置页无此字段：始终保留旧值
     if old_cfg.get("listen"):
         new_cfg["listen"] = old_cfg["listen"]
+
+
+def _collect_device(collector) -> dict:
+    """单台设备采集（供并行 executor 调用）。collect() 内部无共享可变状态，
+    异常在调用侧兜底；此处仅透传 collector 的输出。"""
+    return collector.collect()
 
 
 def _tick() -> None:
@@ -187,70 +215,82 @@ def _tick() -> None:
     store = rt.store
     state = rt.state
 
+    # 设备采集并行化：SSH 探测是最耗时环节，各设备之间无共享状态，并发执行
+    # 以消除「多设备串行累加」带来的长周期（实际周期 ≈ 最慢那台 + interval）。
+    # 每台设备一个线程（collectors 实例内部隔离 net_rate 差值，天然线程安全）。
+    # 采集完成后按设备顺序在主线程写 state / store（写操作很快且带内部锁）。
+    results: list[tuple[str, dict]] = []
     try:
-        for dev_cfg in devices_cfg:
-            did = dev_cfg["id"]
-            collector = rt.collectors.get(did)
-            if collector is None:
-                continue
-            try:
-                data = collector.collect()
-            except Exception as exc:  # noqa: BLE001
-                data = {"online": False, "error": f"采集异常: {exc}"}
-            online = bool(data.get("online"))
-            with _lock:
-                state["devices"][did]["online"] = online
-                state["devices"][did]["data"] = data
-                if did not in state["devices"]:
-                    state["devices"][did] = {
-                        "id": did, "name": dev_cfg.get("name", did),
-                        "role": dev_cfg.get("role", ""), "online": online,
-                        "power_auth": False, "data": data, "error": None}
-                state["devices"][did]["error"] = data.get("error") if not online else None
-            if not online:
-                continue
-            cpu = data.get("cpu", {})
-            gpu = data.get("gpu", {})
-            mem = data.get("mem", {})
-            # 内存 store（实时图表）：可靠性高，写失败仅影响本设备，不中断循环
-            store.append(did, "cpu_pct", cpu.get("pct"))
-            store.append(did, "gpu_util", gpu.get("util"))
-            store.append(did, "gpu_temp", gpu.get("temp"))
-            store.append(did, "gpu_power", gpu.get("power"))
-            # CPU 温度取 ACPI 热区最大值（与设备卡片展示口径一致）
-            acpitz = data.get("hardware", {}).get("temps", {}).get("acpitz") or []
-            if acpitz:
-                store.append(did, "cpu_temp", max(acpitz))
-            if mem.get("total"):
-                store.append(did, "mem_pct", round(mem["used"] / mem["total"] * 100, 1))
-            for iface, rates in data.get("net_rate", {}).items():
-                store.append(did, f"net_rx_{iface}", rates.get("rx_bps"))
-                store.append(did, f"net_tx_{iface}", rates.get("tx_bps"))
-            for disk in data.get("disk", []):
-                _append_disk(store, did, disk)
-            # 持久化到 SQLite：可能因文件锁/IO 等问题失败（如跨 Docker 挂载的
-            # 'database is locked'）。必须 per-device 隔离：写第一台失败不能
-            # 中断整个 for 循环，否则会连累后续所有设备都不被采集（表现为其他
-            # 设备永远显示离线）。SQLite 写入线程通过内部锁串行化。
-            try:
-                cpa = rt.persist
-                cpa.append(did, "cpu_pct", cpu.get("pct"))
-                cpa.append(did, "gpu_util", gpu.get("util"))
-                cpa.append(did, "gpu_temp", gpu.get("temp"))
-                cpa.append(did, "gpu_power", gpu.get("power"))
-                if acpitz:
-                    cpa.append(did, "cpu_temp", max(acpitz))
-                if mem.get("total"):
-                    cpa.append(did, "mem_pct", round(mem["used"] / mem["total"] * 100, 1))
-                for iface, rates in data.get("net_rate", {}).items():
-                    cpa.append(did, f"net_rx_{iface}", rates.get("rx_bps"))
-                    cpa.append(did, f"net_tx_{iface}", rates.get("tx_bps"))
-                for disk in data.get("disk", []):
-                    _append_disk(cpa, did, disk)
-            except Exception:  # noqa: BLE001 - 持久化失败不中断采集循环
-                pass
-    except Exception:  # noqa: BLE001 - 单轮采集异常不退出
+        with ThreadPoolExecutor(max_workers=max(1, len(devices_cfg))) as pool:
+            futures: list[tuple[str, object]] = []
+            for dev_cfg in devices_cfg:
+                did = dev_cfg["id"]
+                collector = rt.collectors.get(did)
+                if collector is None:
+                    continue
+                futures.append((did, pool.submit(_collect_device, collector)))
+            for did, fut in futures:
+                try:
+                    data = fut.result()
+                except Exception as exc:  # noqa: BLE001 - 单台采集异常兜底
+                    data = {"online": False, "error": f"采集异常: {exc}"}
+                results.append((did, data))
+    except Exception:  # noqa: BLE001 - 并行框架异常不退出
         pass
+
+    for did, data in results:
+        online = bool(data.get("online"))
+        with _lock:
+            state["devices"][did]["online"] = online
+            state["devices"][did]["data"] = data
+            if did not in state["devices"]:
+                state["devices"][did] = {
+                    "id": did, "name": did,
+                    "role": "", "online": online,
+                    "power_auth": False, "data": data, "error": None}
+            state["devices"][did]["error"] = data.get("error") if not online else None
+        if not online:
+            continue
+        cpu = data.get("cpu", {})
+        gpu = data.get("gpu", {})
+        mem = data.get("mem", {})
+        # 内存 store（实时图表）：可靠性高，写失败仅影响本设备，不中断循环
+        store.append(did, "cpu_pct", cpu.get("pct"))
+        store.append(did, "gpu_util", gpu.get("util"))
+        store.append(did, "gpu_temp", gpu.get("temp"))
+        store.append(did, "gpu_power", gpu.get("power"))
+        # CPU 温度取 ACPI 热区最大值（与设备卡片展示口径一致）
+        acpitz = data.get("hardware", {}).get("temps", {}).get("acpitz") or []
+        if acpitz:
+            store.append(did, "cpu_temp", max(acpitz))
+        if mem.get("total"):
+            store.append(did, "mem_pct", round(mem["used"] / mem["total"] * 100, 1))
+        for iface, rates in data.get("net_rate", {}).items():
+            store.append(did, f"net_rx_{iface}", rates.get("rx_bps"))
+            store.append(did, f"net_tx_{iface}", rates.get("tx_bps"))
+        for disk in data.get("disk", []):
+            _append_disk(store, did, disk)
+        # 持久化到 SQLite：可能因文件锁/IO 等问题失败（如跨 Docker 挂载的
+        # 'database is locked'）。必须 per-device 隔离：写第一台失败不能
+        # 中断整个 for 循环，否则会连累后续所有设备都不被采集（表现为其他
+        # 设备永远显示离线）。SQLite 写入线程通过内部锁串行化。
+        try:
+            cpa = rt.persist
+            cpa.append(did, "cpu_pct", cpu.get("pct"))
+            cpa.append(did, "gpu_util", gpu.get("util"))
+            cpa.append(did, "gpu_temp", gpu.get("temp"))
+            cpa.append(did, "gpu_power", gpu.get("power"))
+            if acpitz:
+                cpa.append(did, "cpu_temp", max(acpitz))
+            if mem.get("total"):
+                cpa.append(did, "mem_pct", round(mem["used"] / mem["total"] * 100, 1))
+            for iface, rates in data.get("net_rate", {}).items():
+                cpa.append(did, f"net_rx_{iface}", rates.get("rx_bps"))
+                cpa.append(did, f"net_tx_{iface}", rates.get("tx_bps"))
+            for disk in data.get("disk", []):
+                _append_disk(cpa, did, disk)
+        except Exception:  # noqa: BLE001 - 持久化失败不中断采集循环
+            pass
 
     # vLLM 状态
     try:
@@ -342,31 +382,39 @@ def _tick() -> None:
                 if dev_cfg["id"] in state["devices"]:
                     state["devices"][dev_cfg["id"]]["power_auth"] = ok
 
-    # FanBoard：HTTP 方案，按 poll_interval_s 节流刷新板子实时状态缓存，
-    # 让「风扇状态」即使在被查询前也已就绪；失败静默降级，绝不中断采集循环。
+    # FanBoard：按 poll_interval_s 节流「非阻塞」刷新板子实时状态缓存。
+    # 板子 HTTP 响应可能慢（实测 fanboard-cdb4.local 约 3s），若同步等待会
+    # 显著拉长整个采集周期。改用 poll_fetch_nonblocking() 立即返回，让拉取
+    # 在 daemon 线程后台进行：功能保留、刷新不再被拖慢、失败静默降级。
     try:
         fb = rt.fanboard
         if fb.enabled and fb.base_url:
             poll = fb.poll_interval_s
             if now_t - getattr(rt, "_fanboard_last_poll", 0.0) >= poll:
-                try:
-                    fb.fetch_realtime()
-                except Exception:  # noqa: BLE001
-                    pass
+                fb.poll_fetch_nonblocking()
                 setattr(rt, "_fanboard_last_poll", now_t)
     except Exception:  # noqa: BLE001 - 上报故障不阻塞采集
         pass
 
 
 def _collect_loop() -> None:
+    """后台采集主循环。
+
+    采用「周期内固定 tick」：记录本轮开始时间，sleep 到距下一 tick 的固定
+    间隔（扣掉本轮实际耗时）。相比「处理完才 sleep 整段」，采样点时间戳更
+    均匀，且某轮超耗时不会把 sleep 整段累加拖延（超时则立即续下一轮）。
+    """
     while True:
         rt = get_runtime()
         interval = rt.interval if rt else 5
+        tick_start = time.time()
         try:
             _tick()
         except Exception:  # noqa: BLE001 - 采集循环永不退出
             pass
-        time.sleep(interval)
+        remain = interval - (time.time() - tick_start)
+        if remain > 0:
+            time.sleep(remain)
 
 
 def _validate_cfg(cfg: dict) -> str | None:
@@ -674,12 +722,13 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
                 break
         if not head_cfg:
             return jsonify({"error": "未配置 head 设备"}), 400
-        from dgx_monitor import ssh as ssh_mod
-        container = rt.vllm_cfg.get("container_name", "")
+        from dgx_monitor import control as control_mod
+        # 容器名取「当前 active 服务」的自动发现结果（切换后不会取到旧容器）
+        container = control_mod.active_container_name(rt.cfg, rt.devices_cfg, rt.ssh_cfg)
+        if not container:
+            return jsonify({"error": "未发现正在运行的 vLLM 容器"}), 400
         cmd = f"docker logs --tail {lines} {container} 2>&1 || echo '容器不存在或未运行'"
-        res = ssh_mod.run(head_cfg, cmd, timeout=30,
-                          connect_timeout=int(rt.ssh_cfg.get("connect_timeout", 8)),
-                          batch_mode=bool(rt.ssh_cfg.get("batch_mode", True)))
+        res = control_mod._ssh(head_cfg, rt.ssh_cfg, cmd, timeout=30)
         return jsonify({"logs": res.output, "returncode": res.returncode})
 
     @app.get("/api/processes/<device_id>")
@@ -722,6 +771,36 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         rt = get_runtime()
         return _task_response(vllm_control(rt.vllm_cfg, rt.devices_cfg, rt.ssh_cfg,
                                            action, rt.tasks))
+
+    @app.get("/api/vllm/services")
+    def api_vllm_services():
+        """返回自动发现的 vLLM 服务目录（head 机 systemd unit + 启动链模型挖掘）。
+
+        body: {units:[unit 粒度], models:[按模型去重的切换列表], active_unit,
+        api_models:[运行中实时模型档案]}。实时 SSH 查询（只读，不影响服务）。
+        head 不可达时回退 config 服务表并标注 detected=False。
+        """
+        rt = get_runtime()
+        if rt is None:
+            return jsonify({"error": "服务未就绪"}), 503
+        return jsonify(vllm_status(rt.cfg, rt.devices_cfg, rt.ssh_cfg))
+
+    @app.post("/api/vllm/switch")
+    def api_vllm_switch():
+        """触发多服务互斥切换。body: {"model": "<模型id>"}（推荐）或
+        {"service": "<unit名|config服务id>"}（兼容）→ 返回 task_id。
+
+        目标先按模型 id / unit 名解析（discover 目录），找不到时明确报错。
+        """
+        rt = get_runtime()
+        if rt is None:
+            return jsonify({"error": "服务未就绪"}), 503
+        body = request.get_json(silent=True) or {}
+        target = (body.get("model") or body.get("service") or "").strip()
+        if not target:
+            return jsonify({"error": "缺少 model/service 字段"}), 400
+        return _task_response(
+            vllm_switch(rt.cfg, rt.devices_cfg, rt.ssh_cfg, target, rt.tasks))
 
     @app.post("/api/device/<device_id>/<action>")
     def api_device_action(device_id: str, action: str):

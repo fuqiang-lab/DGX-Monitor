@@ -69,9 +69,25 @@
   "vllm": {
     "api_base": "http://192.168.1.101:8888",
     "api_key": "YOUR_API_KEY",
-    "model": "you-model-name",
-    "service": "dspark-vllm.service",
     "head_device": "node01",
-    "container_name": "dspark-vllm-gx10-vllm-dspark-1"
+    "unit_pattern": "dspark-*",
+    "services": [
+      {
+        "id": "0731-stage",
+        "label": "0731 文本（stage-c，默认）",
+        "service": "dspark-0731-stage.service",
+        "container_name": "vllm_ds4_0731",
+        "model": "deepseek-v4-flash-0731",
+        "description": "可选覆盖层：仅覆盖自动发现结果的展示字段，可不配",
+        "default": true
+      },
+      {
+        "id": "vision",
+        "label": "Vision-Exp（stage-c）",
+        "service": "dspark-vision.service",
+        "container_name": "vllm_ds4_vision",
+        "model": "deepseek-v4-flash-vision-exp"
+      }
+    ]
   }
 }

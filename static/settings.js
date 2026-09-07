@@ -89,10 +89,8 @@
       vllm: {
         api_base: document.getElementById("vllm_api_base").value.trim(),
         api_key: document.getElementById("vllm_api_key").value,
-        model: document.getElementById("vllm_model").value.trim(),
-        service: document.getElementById("vllm_service").value.trim(),
         head_device: document.getElementById("vllm_head").value.trim(),
-        container_name: document.getElementById("vllm_container").value.trim(),
+        unit_pattern: document.getElementById("vllm_unit_pattern").value.trim() || "dspark-*",
       },
       listen: { host: "127.0.0.1", port: 5000 },
     };
@@ -175,10 +173,8 @@
       document.getElementById("vllm_api_key").value = "";
       document.getElementById("vllm_api_key").placeholder =
         v._has_api_key ? "已设置，留空保持不变" : "";
-      document.getElementById("vllm_model").value = v.model || "";
-      document.getElementById("vllm_service").value = v.service || "";
       document.getElementById("vllm_head").value = v.head_device || "";
-      document.getElementById("vllm_container").value = v.container_name || "";
+      document.getElementById("vllm_unit_pattern").value = v.unit_pattern || "dspark-*";
 
       document.getElementById("collect_interval").value = cfg.collect_interval || 5;
       document.getElementById("history_points").value = cfg.history_points || 600;

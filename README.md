@@ -10,7 +10,7 @@
 | vLLM 监控 | `/health` 状态、版本、运行/等待请求数、prompt tokens 累计、生成/输入(prefill)速率、KV 占用、Prefix 缓存命中率、TTFT/E2E 延迟、容器状态、实时日志 |
 | 实时图表 | CPU/GPU 利用率、内存/硬盘使用率、GPU 功耗、fabric 与有线/WiFi 网络吞吐、设备温度、vLLM 请求数与 **Token 生成速率**（tok/s）等曲线；设置页可勾选仪表盘显示哪些图表 |
 | 设备控制 | 一键关机/一键重启（先停 vLLM → 按 worker→head 顺序）、各设备单独重启/关机（需设备端电源免密 sudo） |
-| vLLM 控制 | 启动/重启/停止（head 机 `systemctl dspark-vllm.service`，冷启动约 8-10 分钟，后台任务显示进度） |
+| vLLM 控制 | **自动发现** head 机 vLLM systemd 服务与承载模型（启动链挖掘，无需手填），控制区按模型列出可切换项（互斥：共用 GPU 与 8888 端口，同刻仅一个）、启动/重启/停止（head 机 `systemctl`，冷启动约 6-13 分钟，后台任务显示进度）；顶部卡片实时展示运行中模型的档案（id / 检查点路径 / 上下文长度，来自 `/v1/models`） |
 | FanBoard 风扇控制 | 直接调用板子局域网 HTTP API 下发**手动调速/自动温控**、读取实时风扇状态；并可把 A/B 状态经 `/api/fanboard/status` 供给板子轮询 |
 | 配置 | 内置配置页 `/settings`：运行时编辑主机地址/SSH 用户名密码/vLLM/图表显示等，保存后**热应用**（免重启） |
 
@@ -99,9 +99,17 @@ docker compose ps               # 状态（含 HEALTHCHECK）
 | `dashboard.charts` | 仪表盘显示的图表 id 列表（缺省全部）。在设置页「📊 图表显示」勾选，保存后立即生效 |
 | `devices[i]` | 每台设备（**可配置任意数量**）：`id`/`name`/`role`(head/worker)/`host`(IP)/`port`/`user`/`password`（留空=密钥免密）/`alias`(免密回退别名) |
 | `fanboard` | FanBoard 上报与控制（可选）：`enabled`/`base_url`(板子 HTTP 地址，默认 `http://fanboard-cdb4.local`)/`fan_id`(实际风扇，默认 fan1)/`timeout`/`poll_interval_s`/`device_map`(A/B 映射)/`thermal_defaults`(调速默认载荷) |
-| `vllm.api_base` | vLLM API 地址（head 机局域网 IP） |
+| `vllm.api_base` | vLLM API 地址（head 机局域网 IP）；运行中模型的档案（id/root/上下文长度）实时取自 `/v1/models` |
 | `vllm.api_key` | API Key（/v1/* 鉴权，健康检查免鉴权） |
-| `vllm.service` | systemd 服务名（必须带 `.service` 后缀，sudoers 精确匹配） |
+| `vllm.head_device` | head 设备 id（控制/状态查询在此设备执行 systemctl） |
+| `vllm.unit_pattern` | **自动发现**的 systemd unit 前缀（默认 `dspark-*`；head 机 `systemctl list-unit-files` 按此过滤） |
+| `vllm.services[]` | **可选覆盖层**：不再需要维护服务/模型清单（head 自动发现），仅当想覆盖某 unit 的展示字段（`label`/`description`/`container_name`/`model` 提示）时配置；每项 `service` 为 systemd 服务名（须带 `.service` 后缀），与发现的 unit 同名即命中。设置页保存不会删除该覆盖层 |
+
+> 模型/服务均为**自动探测**：候选服务 = head 机匹配 `unit_pattern` 的 systemd unit；
+> 每个 unit 承载的模型从启动链脚本（`--served-model-name` / `SERVED_MODEL_NAME` 等）尽力挖掘；
+> 运行中服务的模型档案以 `/v1/models` 实时响应为准。无需手填「当前运行模型」。
+> 同一模型 id 被多个服务承载时，切换自动选 active → default → enabled 优先的承载服务。
+> 旧单服务键（`model`/`service`/`container_name`）仍被兼容读取，仅用于回退/覆盖提示。
 
 **SSH 认证**（paramiko，支持通用 IP+用户名+密码）：
 - 配置了 `host` + `password` → 走 paramiko 密码认证
@@ -126,7 +134,7 @@ docker compose ps               # 状态（含 HEALTHCHECK）
 
 1. **SSH 连接**：配 `host`+`password` 即可（paramiko）；或用 SSH 密钥/系统别名。
 2. **vLLM 控制**：head 机配置 `/etc/sudoers.d/vllm`
-   （`systemctl start/stop/status/restart dspark-vllm.service` 免密）。
+   （`systemctl start/stop/status/restart` 三个 `dspark-*.service` 与 `docker` 容器清理免密）。
 3. **设备电源控制**：各设备配置 `/etc/sudoers.d/dgx-power`
    （`systemctl reboot/poweroff` 免密）。未配置时面板按钮禁用并提示。
 
@@ -142,8 +150,14 @@ docker compose ps               # 状态（含 HEALTHCHECK）
 - 所有控制操作（重启/关机/停 vLLM）都会**真实执行**，前端有二次确认。
 - 页面最下方「🎛 设备控制」卡（默认折叠，点击展开）集中控制：
   - **一键关机** / **一键重启**：先停止 vLLM → 再按 worker → head 顺序执行各设备
-  - **🧠 vLLM 服务控制**：启动 / 重启 / 停止（head 机 systemd）
+  - **🧠 vLLM 模型切换**：控制卡列出 head 机**自动发现**的可用模型（含承载服务/容器/上下文长度），
+    标注当前运行项；「▶ 启动 / ↻ 重启 / ⏹ 停止」作用于当前运行或默认承载服务
   - **各设备单独**重启 / 关机（带在线徽标与未授权禁用提示）
+- **切换模型**：点目标模型卡片会二次确认（提示先停当前服务、冷启动 6-13 分钟、服务中断），
+  系统自动执行「停其它承载服务 → 容器兜底清理（head + worker 经跳板）→ 启动目标并等待就绪」。
+  同一模型 id 被多个服务承载时只展示一个条目（自动选 active → default → enabled 优先的承载服务，
+  列表标注「承载 N 个服务」）。切换在后台线程执行，进度见「最近任务」；完成后页头模型名与
+  vLLM 卡片档案自动刷新（每 60s 低频重探服务目录）。
 - 设备重启/关机：自动先停 vLLM 再按 worker→head 顺序；重启后 systemd 自启恢复 vLLM。
 - 操作在后台线程执行，进度显示「最近任务」；vLLM 卡「📜 日志」查看实时输出。
 
@@ -244,8 +258,9 @@ dgx-monitor/
 │   ├── runtime.py            # 可热重载的运行容器（配置热应用）
 │   ├── ssh.py                # SSH 执行（paramiko 密码/密钥 + 系统 ssh 回退）
 │   ├── collector.py          # 设备指标采集与解析（含硬件温度）
-│   ├── vllm.py               # vLLM /health /metrics 监控（局域网直连 + SSH 兜底）
-│   ├── control.py            # 电源/vLLM 控制（后台任务）
+│   ├── vllm.py               # vLLM /health /v1/models /metrics 监控（局域网直连 + SSH 兜底）
+│   ├── discover.py           # vLLM 服务/模型自动发现（systemd unit + 启动链挖掘 + 按模型去重）
+│   ├── control.py            # 电源/vLLM 控制（后台任务；切换目标由 discover 目录解析）
 │   ├── fanboard.py           # FanBoard 聚合上报 + 风扇调速（HTTP + TCP 双通道）
 │   └── store.py              # 历史指标环形缓冲
 ├── static/                   # 前端（原生 JS + 本地化 ECharts）

@@ -3,8 +3,6 @@
 
 const POLL = Math.max(3, (window.__collectInterval || 5));
 let deviceOrder = [];
-let prevTokens = null;       // 上一轮 token 总量，用于计算速率
-let lastVllm = null;
 let charts = {};
 let confirmCb = null;
 
@@ -218,6 +216,32 @@ function fmtSec(v) {
   return v.toFixed(4) + " s";
 }
 
+/* 上下文长度友好显示：1048576 → 1M；4096 → 4K */
+function fmtCtxLen(n) {
+  if (n == null || isNaN(n)) return "-";
+  const v = Number(n);
+  if (v >= 1e6) {
+    const mv = v / 1e6;
+    return (Number.isInteger(mv) ? mv : mv.toFixed(1)) + "M";
+  }
+  if (v >= 1e3) {
+    const kv = v / 1e3;
+    return (Number.isInteger(kv) ? kv : kv.toFixed(1)) + "K";
+  }
+  return String(Math.round(v));
+}
+
+/* 当前运行的模型档案（/v1/models 实时）细节文本，供 tooltip */
+function modelDetail(m0) {
+  if (!m0) return "";
+  const parts = [];
+  if (m0.root) parts.push("检查点 " + m0.root);
+  if (m0.max_model_len) parts.push("上下文长度 ≤ " + fmtCtxLen(m0.max_model_len) + " tokens");
+  if (m0.owned_by) parts.push("owned_by " + m0.owned_by);
+  if (m0.created) parts.push("启动 " + new Date(m0.created * 1000).toLocaleString());
+  return parts.join("\n");
+}
+
 function renderVllm(v, cfg) {
   const badge = $("vllm-badge");
   if (v.reachable) {
@@ -227,7 +251,22 @@ function renderVllm(v, cfg) {
     badge.className = "badge bad";
     badge.textContent = "○ 不可用";
   }
-  $("vllm-model").textContent = v.model || cfg.model || "-";
+  // 模型 = /v1/models 实时档案（权威，不再信任手填配置）；meta 行展示关键档案
+  const m0 = (v.models && v.models.length) ? v.models[0] : null;
+  const modelEl = $("vllm-model");
+  modelEl.textContent = (m0 && m0.id) || v.model || "-";
+  const detail = modelDetail(m0);
+  if (detail) modelEl.dataset.tip = detail;
+  const metaEl = $("vllm-model-meta");
+  if (m0 && (m0.root || m0.max_model_len)) {
+    const parts = [];
+    if (m0.max_model_len) parts.push("上下文 " + fmtCtxLen(m0.max_model_len) + " tokens");
+    if (m0.root) parts.push(m0.root);
+    metaEl.textContent = parts.join(" · ");
+    metaEl.title = detail;
+  } else {
+    metaEl.textContent = "";
+  }
   $("vllm-version").textContent = v.version || "-";
   const m = v.metrics || {};
   $("vllm-running").textContent = m.running != null ? fmtCount(m.running) : "-";
@@ -236,21 +275,11 @@ function renderVllm(v, cfg) {
   $("vllm-prompt").textContent = fmtCount(m.prompt_tokens_total);
   $("vllm-gentotal").textContent = fmtCount(v.gen_total);
 
-  // token 速率（瞬时）：相邻两次采样 generation 增量 ÷ 时间差。v.ts 为秒（time.time）
-  if (prevTokens != null && v.reachable &&
-      m.generation_tokens_total != null && lastVllm && lastVllm.ts) {
-    const dt = (v.ts - lastVllm.ts) || 0;
-    if (dt > 0) {
-      const dGen = (m.generation_tokens_total || 0) - (lastVllm.metrics?.generation_tokens_total || 0);
-      $("vllm-genrate").textContent = fmtCount(Math.max(0, dGen) / dt) + " tok/s";
-    } else {
-      $("vllm-genrate").textContent = "-";
-    }
-  } else {
-    $("vllm-genrate").textContent = "-";
-  }
-  prevTokens = m.generation_tokens_total;
-  lastVllm = v;
+  // token 速率（瞬时）：直接复用后端在采集 tick 内计算的 gen_rate（相邻两次
+  // 采样 generation 差值 ÷ 时间差）。前端不再做二次差分——否则会在后端已抹平
+  // 的长窗口上再叠加一层前端轮询差分，让数值更滞后、与 DSH 等实时工具对不上。
+  $("vllm-genrate").textContent =
+    (v.gen_rate != null) ? fmtCount(v.gen_rate) + " tok/s" : "-";
   // 平均生成速率（自最近一次重置以来的累计生成 / 耗时）
   $("vllm-genavg").textContent =
     (v.gen_avg_tps != null && !isNaN(v.gen_avg_tps))
@@ -564,6 +593,9 @@ async function poll() {
     renderTasks(data.tasks);
     refreshCharts();
     refreshFanState();
+    // 模型/服务目录低频刷新（每 12 轮 ≈ 60s，7-8 条轻量只读 SSH）
+    window.__svcPollN = (window.__svcPollN || 0) + 1;
+    if (window.__svcPollN % 12 === 0) refreshVllmServices();
   } catch (e) {
     $("refresh-time").textContent = "⚠ 连接后端失败: " + e.message;
   }
@@ -771,14 +803,151 @@ function bindFanControl() {
   });
 }
 
+/* ---------- vLLM 模型自动发现与切换（目录来自 /api/vllm/services） ---------- */
+let activeVllmModel = null;   // 当前运行中的模型 id（自动发现目录标注 active 者）
+
+/* 更新页头模型/后端信息：跟随自动发现的运行模型，而非写死配置 */
+function updateModelInfo() {
+  const cfg = window.__cfg || {};
+  const v = cfg.vllm || {};
+  const modelTxt = activeVllmModel
+    ? activeVllmModel
+    : (v.model ? (v.model + "（未运行）") : "未运行");
+  const apiTxt = v.api_base || "-";
+  $("model-info").textContent = `模型 ${modelTxt} · 后端 ${apiTxt}`;
+}
+
+/* 渲染「切换模型」列表：目录已按模型 id 去重；同一模型多个承载服务时
+ * 只展示主承载（active > default > enabled 优先），用户点模型即切换。 */
+function renderVllmSwitch(data) {
+  const wrap = $("vllm-svc-switch");
+  const statusEl = $("vllm-switch-status");
+  wrap.textContent = "";
+  const models = (data && data.models) || [];
+  const active = models.find((m) => m.active === "active") || null;
+  activeVllmModel = null;
+  if (active) {
+    activeVllmModel = active.model || active.label || "";
+  }
+  if (active) {
+    const extra = [active.unit, active.container && ("容器 " + active.container)]
+      .filter(Boolean).join(" · ");
+    statusEl.textContent = `当前运行：${active.model || "(模型未识别)"}${extra ? "（" + extra + "）" : ""}`;
+  } else {
+    statusEl.textContent = (data && data.error && !data.detected)
+      ? ("⚠ " + data.error + "（显示配置记录，未实时探测）")
+      : "当前无运行中的 vLLM 服务";
+  }
+  if (models.length === 0) {
+    const p = document.createElement("div");
+    p.className = "pc-note muted";
+    p.textContent = (data && data.error) || "未发现可用模型/服务";
+    wrap.appendChild(p);
+    updateModelInfo();
+    return;
+  }
+  models.forEach((m) => {
+    const title = m.model || m.label || m.unit || "未命名模型";
+    const card = document.createElement("div");
+    card.className = "pc-svc-card" + (m.active === "active" ? " on" : "");
+    const head = document.createElement("div");
+    head.className = "pc-svc-head";
+    head.textContent = title;
+    if (!m.model) {
+      const t = document.createElement("span");
+      t.className = "badge";
+      t.textContent = "模型未识别";
+      t.title = "该服务承载模型未知（未运行或无法从启动链识别），切换后由 /v1/models 自动补全";
+      head.appendChild(t);
+    }
+    if (m.default) {
+      const d = document.createElement("span");
+      d.className = "badge";
+      d.textContent = "默认";
+      head.appendChild(d);
+    }
+    if (m.active === "active") {
+      const b = document.createElement("span");
+      b.className = "badge ok";
+      b.textContent = "运行中";
+      head.appendChild(b);
+    } else if (m.active === "activating") {
+      const b = document.createElement("span");
+      b.className = "badge warn";
+      b.textContent = "启动中";
+      head.appendChild(b);
+    }
+    card.appendChild(head);
+    const meta = document.createElement("div");
+    meta.className = "pc-svc-meta muted";
+    const metaParts = [];
+    if (m.max_model_len) metaParts.push("上下文 " + fmtCtxLen(m.max_model_len) + " tokens");
+    if (m.container) metaParts.push("容器 " + m.container);
+    if (m.unit && m.unit !== title) metaParts.push(m.unit);
+    if (m.carriers > 1) metaParts.push("承载 " + m.carriers + " 个服务");
+    meta.textContent = metaParts.join(" · ") || " ";
+    card.appendChild(meta);
+    const btn = document.createElement("button");
+    btn.className = "btn" + (m.active === "active" ? "" : " ok");
+    const running = m.active === "active" || m.active === "activating";
+    btn.disabled = running;
+    btn.textContent = m.active === "active" ? "运行中（当前）"
+      : m.active === "activating" ? "启动中…" : "切换到该模型";
+    btn.title = running
+      ? "该模型正在运行，无法切换"
+      : "先停当前运行的服务并清理容器，再启动承载「" + title + "」的服务（冷启动 6-13 分钟）";
+    btn.addEventListener("click", () => {
+      const curTxt = active ? (active.model || active.label || active.unit) : "当前运行的服务";
+      askConfirm("切换 vLLM 模型到「" + title + "」",
+        "将先停止 " + curTxt + " 并清理残留容器（服务中断），再启动承载该模型的 systemd 服务 "
+        + m.unit + "（若同 id 模型有多个承载服务，自动选 active/default/enabled 优先者）。"
+        + "冷启动约 6-13 分钟，期间服务不可用。确认执行？",
+        () => postModelSwitch(m));
+    });
+    card.appendChild(btn);
+    wrap.appendChild(card);
+  });
+  updateModelInfo();
+}
+
+async function refreshVllmServices() {
+  const r = await apiFetch("/api/vllm/services").catch(() => null);
+  let data = null;
+  if (r && r.ok) data = await r.json().catch(() => null);
+  renderVllmSwitch(data || { models: [], error: "读取失败" });
+  updateModelInfo();
+}
+
+function postModelSwitch(m) {
+  const target = m.model ? m.model : (m.unit || "");
+  const label = m.model || m.unit || "";
+  (async () => {
+    const r = await apiFetch("/api/vllm/switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(m.model ? { model: m.model } : { service: m.unit }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok) {
+      showModal("切换任务已触发",
+        "正在停其它服务并启动「" + label + "」。\n任务 ID: " + (data.task_id || "") +
+        "\n可在「最近任务」中查看进度；完成后模型状态会自动刷新。");
+      setTimeout(poll, 500);
+      setTimeout(refreshVllmServices, 3000);
+    } else {
+      showModal("切换失败", data.error || ("HTTP " + r.status));
+    }
+  })();
+}
+
 function bindActions(cfg) {
   document.querySelectorAll("[data-vllm]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const action = btn.dataset.vllm;
       const map = {
-        start: ["启动 vLLM", "将启动 vLLM 服务。冷启动约 8-10 分钟（权重加载 + JIT），期间服务不可用。确认执行？"],
-        restart: ["重启 vLLM", "将重启 vLLM 服务，服务会中断约 8-10 分钟。确认执行？"],
-        stop: ["停止 vLLM", "将停止 vLLM 服务（先 worker 后 head）。确认执行？"],
+        start: ["启动 vLLM", "将启动「当前/默认」的 vLLM 模型服务。冷启动约 6-13 分钟（权重加载 + JIT），期间服务不可用。确认执行？"],
+        restart: ["重启 vLLM", "将重启当前运行的 vLLM 模型服务，服务会中断约 6-13 分钟。确认执行？"],
+        stop: ["停止 vLLM", "将停止当前运行的 vLLM 模型服务（先 worker 后 head）。确认执行？"],
       };
       askConfirm(map[action][0], map[action][1],
         () => postAction("/api/vllm/" + action, "vLLM " + map[action][0] + " 已触发"));
@@ -833,13 +1002,13 @@ async function init() {
   if (cfg && !cfg.error) {
     window.__cfg = cfg;
     const v = cfg.vllm || {};
-    const modelTxt = v.model || cfg.model || "-";
-    const apiTxt = v.api_base || cfg.api_base || "-";
-    $("model-info").textContent = `模型 ${modelTxt} · 后端 ${apiTxt}`;
+    const apiTxt = v.api_base || "-";
+    $("model-info").textContent = `模型 探测中… · 后端 ${apiTxt}`;
     applyChartVisibility();   // 按设置页勾选的图表列表显示/隐藏图表卡片
     applyVllmVisibility();    // 按设置页勾选的参数列表显示/隐藏 vLLM 参数框
   }
   bindActions(cfg || {});
+  refreshVllmServices();   // 自动探测 vLLM 服务与可用模型并渲染切换区（含当前运行模型档案）
   poll();
   setInterval(poll, POLL * 1000);
 }

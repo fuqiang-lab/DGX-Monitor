@@ -34,6 +34,7 @@ FanBoard 板子已连入局域网，自带 HTTP API，基础地址 `http://fanbo
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -145,6 +146,8 @@ class FanboardReporter:
         self.cfg = cfg
         self.state = state
         self._fan_state_cache = {}
+        # 防止非阻塞轮询与前一次拉取重叠（板子响应慢时可能耗时数秒）
+        self._fetch_lock = threading.Lock()
 
     # ---- 配置读取 ----
     @property
@@ -297,6 +300,24 @@ class FanboardReporter:
             raise FanboardError(f"FanBoard 实时状态读取失败 (HTTP {st})")
         self._fan_state_cache = obj
         return obj
+
+    def poll_fetch_nonblocking(self) -> None:
+        """非阻塞刷新板子实时状态缓存：立即返回，不阻塞采集主循环。
+
+        板子 HTTP 响应可能慢（数秒）。若让采集主循环同步等待，会显著拉长
+        整个采集周期（表现为仪表盘刷新变慢）。这里起一个 daemon 线程执行
+        fetch_realtime，用锁避免与上一次仍在途的拉取重叠；命中失败静默跳过。
+        """
+        if not self._fetch_lock.acquire(blocking=False):
+            return  # 上一次拉取仍在途中，本轮跳过，避免重叠
+        def _run():
+            try:
+                self.fetch_realtime()
+            except Exception:  # noqa: BLE001 - 板子故障静默降级
+                pass
+            finally:
+                self._fetch_lock.release()
+        threading.Thread(target=_run, daemon=True).start()
 
     def fan_state(self) -> dict:
         """返回当前风扇运行状态（板子实测为准,失败回退内存记录）。"""

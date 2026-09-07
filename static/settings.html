@@ -52,16 +52,18 @@ form .card { margin-bottom:14px; }
     <div class="actions"><button type="button" id="btn-add-device" class="btn ok">+ 添加主机</button></div>
   </div>
 
-  <!-- vLLM 服务 -->
+  <!-- vLLM 服务（自动发现） -->
   <div class="card">
     <div class="group-title">🧠 vLLM 服务</div>
+    <p class="hint" style="margin:0 0 10px;">服务清单与可用模型由 head 机 <b>自动探测</b>
+      （systemd unit 启动链 + 运行中 /v1/models），无需手填模型名/服务名/容器名；
+      同一 id 的模型若由多个服务承载，自动优先 active → default → enabled 者。
+      如需覆盖展示信息，可编辑 config.json 的 <code>vllm.services</code>。</p>
     <div class="form-grid">
       <div class="fmt"><label>API 地址 (api_base)</label><input id="vllm_api_base" placeholder="http://192.168.0.86:8888"></div>
-      <div class="fmt"><label>API Key</label><input id="vllm_api_key" placeholder="fq-dgx"></div>
-      <div class="fmt"><label>模型名</label><input id="vllm_model" placeholder="deepseek-v4-flash-0731"></div>
-      <div class="fmt"><label>systemd 服务名</label><input id="vllm_service" placeholder="dspark-vllm.service"></div>
+      <div class="fmt"><label>API Key</label><input id="vllm_api_key" placeholder="your-api-key"></div>
       <div class="fmt"><label>head 设备 id</label><input id="vllm_head" placeholder="spark01"></div>
-      <div class="fmt"><label>容器名</label><input id="vllm_container" placeholder="dspark-vllm-gx10-vllm-dspark-1"></div>
+      <div class="fmt"><label>systemd 探测前缀（可选）</label><input id="vllm_unit_pattern" placeholder="dspark-*"></div>
     </div>
   </div>
 

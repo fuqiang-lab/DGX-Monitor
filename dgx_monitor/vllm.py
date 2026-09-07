@@ -1,7 +1,9 @@
-"""vLLM 状态监控：/health、/version、/metrics(Prometheus) 解析。
+"""vLLM 状态监控：/health、/version、/v1/models、/metrics(Prometheus) 解析。
 
 优先直连 head 机局域网 API；直连失败时通过 SSH 在 head 机本地 curl 兜底，
 保证面板总能看到真实状态（SSH 管理通道比 vLLM 更可靠）。
+其中「正在运行的模型档案」（模型 id / 检查点路径 root / 上下文长度 max_model_len）
+来自 /v1/models 实时响应——面板展示运行模型不再依赖手填配置。
 """
 from __future__ import annotations
 
@@ -11,6 +13,7 @@ import time
 
 import requests
 
+from . import discover
 from . import ssh
 
 # Prometheus 指标名 -> 输出键
@@ -120,13 +123,15 @@ def fetch_status(cfg: dict, devices: list[dict], ssh_cfg: dict) -> dict:
         "health": None,
         "version": None,
         "model": cfg.get("model", ""),
+        # 实时模型档案：/v1/models data 白名单字段（id/root/max_model_len/owned_by/created）
+        "models": [],
         "metrics": {},
         "source": "",
         "error": "",
         "ts": time.time(),
     }
 
-    # 1) 直连局域网 API（/health 免鉴权）
+    # 1) 直连局域网 API（/health 免鉴权；/v1/models 需鉴权）
     code, _ = _fetch_text(f"{base}/health")
     if code == 200:
         out["reachable"] = True
@@ -141,6 +146,11 @@ def fetch_status(cfg: dict, devices: list[dict], ssh_cfg: dict) -> dict:
         mcode, mtext = _fetch_text(f"{base}/metrics")
         if mcode == 200:
             out["metrics"] = parse_metrics(mtext)
+        # 实时模型档案（尽力而为）：首个模型 id 作为当前运行模型，覆盖配置旧值
+        models = discover.fetch_api_models(base, api_key)
+        if models:
+            out["models"] = models
+            out["model"] = models[0].get("id", out["model"])
         return out
 
     # 2) SSH 兜底：在 head 机本地 curl（127.0.0.1 必达）
@@ -164,6 +174,10 @@ def fetch_status(cfg: dict, devices: list[dict], ssh_cfg: dict) -> dict:
             )
             if res2.ok and res2.stdout:
                 out["metrics"] = parse_metrics(res2.stdout)
+            models = discover.fetch_api_models_ssh(head_cfg, ssh_cfg, api_key)
+            if models:
+                out["models"] = models
+                out["model"] = models[0].get("id", out["model"])
             return out
         out["error"] = f"直连失败，SSH 兜底 health={res.text.strip() or '不可达'}"
     else:

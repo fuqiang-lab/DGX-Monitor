@@ -48,7 +48,11 @@
       <button id="btn-logs" class="btn">📜 日志</button>
     </div>
     <div class="vllm-info">
-      <div class="metric wide"><label>模型</label><span id="vllm-model" data-tip="当前部署的模型名（config.json → vllm.model）">-</span></div>
+      <div class="metric wide vllm-model-box">
+        <label>模型（运行中）</label>
+        <span id="vllm-model" data-tip="当前正在运行的模型档案（/v1/models 实时探测，自动识别，无需手填）">-</span>
+        <span id="vllm-model-meta" class="vllm-model-meta muted"></span>
+      </div>
       <div class="metric wide"><label>版本</label><span id="vllm-version" data-tip="vLLM 服务版本（/version 接口）">-</span></div>
     </div>
   </div>
@@ -91,12 +95,15 @@
       <div class="pc-note muted">一键操作顺序：先停止 vLLM → 再按 worker → head 顺序依次执行各设备。关机后需人工开机恢复。</div>
 
       <div class="pc-group">
-        <div class="pc-group-title">🧠 vLLM 服务控制 <span class="muted">（冷启动约 8-10 分钟）</span></div>
+        <div class="pc-group-title">🧠 vLLM 模型切换 <span class="muted">（自动探测服务与模型 · 共用 GPU 与 8888 端口，同一时刻仅运行一个 · 切换冷启动约 6-13 分钟）</span></div>
         <div class="pc-actions">
-          <button class="btn ok" data-vllm="start" title="启动 vLLM（冷启动约 8-10 分钟）">▶ 启动</button>
-          <button class="btn warn" data-vllm="restart" title="重启 vLLM">↻ 重启</button>
-          <button class="btn danger" data-vllm="stop" title="停止 vLLM">⏹ 停止</button>
+          <button class="btn ok" data-vllm="start" title="启动当前/默认 vLLM 模型服务（冷启动约 6-13 分钟）">▶ 启动</button>
+          <button class="btn warn" data-vllm="restart" title="重启当前 vLLM 模型服务">↻ 重启</button>
+          <button class="btn danger" data-vllm="stop" title="停止当前运行的 vLLM 模型服务">⏹ 停止</button>
         </div>
+
+        <div class="pc-note" id="vllm-switch-status" style="margin-top:8px;">正在探测 vLLM 服务与可用模型…</div>
+        <div class="pc-svc-switch" id="vllm-svc-switch"></div>
       </div>
 
       <div class="pc-group">

@@ -1,0 +1,547 @@
+"""vLLM 服务与可用模型自动发现（head 机 systemd + 启动链文本挖掘，只读）。
+
+为什么需要它
+------------
+旧设计靠 config.json 手填 vllm.model / services 表来告诉面板“跑的是什么模型、
+有哪些服务可切换”。模型或服务一换，面板就失真。本模块改为：
+
+1. 候选服务集 = head 机 `systemctl list-unit-files '<pattern>'`（默认 dspark-*）。
+   锚定 systemd 而非枚举目录/文件，避免把未挂 systemd 的 launcher 脚本也当候选。
+2. 每个 unit 的展示元数据（label/模型 id/容器名/上下文长度）：
+   - unit 片段（Description / WorkingDirectory / ExecStart / Documentation）；
+   - 沿启动链读取脚本与环境文件文本，用正则挖掘标记
+     （--served-model-name / SERVED_MODEL_NAME / NAME= / --max-model-len…），
+     尽力而为，挖不到留空（运行后由 /v1/models 实时补全）；
+   - config 里可选的 vllm.services 表按 unit 名覆盖展示字段（label/description）。
+3. 运行中服务的“模型档案”以实时 /v1/models 为准（id/检查点路径/上下文长度），
+   不再信任配置。
+
+对外主入口：build_catalog()。离线测试 monkeypatch _ssh 与 _http_get_json。
+"""
+from __future__ import annotations
+
+import json
+import re
+import shlex
+import time
+
+import requests
+
+from . import ssh
+
+# systemd unit 名称过滤前缀（可配置：vllm.unit_pattern）
+DEFAULT_UNIT_PATTERN = "dspark-*"
+
+# ---- 启动链文本挖掘标记 ----
+# 模型 id：优先 --served-model-name（vllm serve 参数），其次 env 写法。
+# 文本可能含注释提及（如 "# served-model-name = xxx"），注释行无 "--" 前缀，
+# 故以 findall 取最后一条真实参数行；同一文件内真实行总在注释后。
+_RE_SERVED = re.compile(r"--served-model-name\s+([A-Za-z0-9_.\-/]+)")
+_RE_SERVED_ENV = re.compile(r"SERVED_MODEL_NAME\s*=\s*[\"']?([A-Za-z0-9_.\-/]+)[\"']?")
+# 兜底：无 served-name 时取 --model 路径末段（尽力提示，不保证等于 API id）
+_RE_MODEL_ARG = re.compile(r"--model\s+[\"']?([A-Za-z0-9_./\-]+)[\"']?")
+# 容器名：launcher 脚本常见 NAME="vllm_xxx" 写法（配合 docker run --name "$NAME"）
+_RE_CONTAINER = re.compile(r"(?:^|\s)NAME\s*=\s*[\"']?(vllm[A-Za-z0-9_.\-]*|dspark[A-Za-z0-9_.\-]*)[\"']?")
+# 上下文长度：--max-model-len N / MAX_MODEL_LEN=N
+_RE_MAXLEN = re.compile(r"--max-model-len\s+(\d+)|MAX_MODEL_LEN\s*=\s*[\"']?(\d+)[\"']?")
+
+# 启动链引用路径：绝对 .sh，以及 "$VAR/.../x.sh"（VAR 由同文本内 VAR="/abs" 赋值解析）
+_RE_ABS_SH = re.compile(r"(?<![A-Za-z0-9_\"'\-])/(?:[A-Za-z0-9_.\-]+/)*[A-Za-z0-9_.\-]+\.sh")
+_RE_VAR_REF = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?(/[^\s\"']+\.sh)")
+_RE_VAR_DEF = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[\"']?(/[^\"'\s]+|\./[^\"'\s]+)[\"']?")
+
+# 运行中的真实模型档案字段白名单（/v1/models data 项）
+_MODEL_KEYS = ("id", "root", "max_model_len", "owned_by", "created")
+
+
+def parse_unit_files(text: str) -> list[str]:
+    """解析 `systemctl list-unit-files` 输出，返回匹配的 unit 文件名单（带 .service）。"""
+    out: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("UNIT", "unit files", "listed", "=")) or "unit files listed" in line:
+            continue
+        parts = line.split()
+        if len(parts) >= 1 and parts[0].endswith(".service"):
+            out.append(parts[0])
+    return out
+
+
+def parse_unit_cat(text: str) -> dict:
+    """解析 `systemctl cat <unit>` 片段，返回描述/工作目录/ExecStart/文档等线索。
+
+    ExecStart 形如 `ExecStart=/path/script.sh arg1 arg2`，可能带引号。
+    返回 {desc, working_dir, exec_script, exec_args, doc_sh, fragment}。
+    """
+    info: dict = {"desc": "", "working_dir": "", "exec_script": "", "exec_args": [],
+                  "doc_sh": "", "fragment": "", "exec_line": ""}
+    section = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("# /"):
+            info["fragment"] = line[2:].strip()
+            continue
+        if line.startswith("["):
+            section = line.strip("[]").lower()
+            continue
+        if section == "unit":
+            if line.startswith("Description="):
+                info["desc"] = line.split("=", 1)[1].strip()
+            elif line.startswith("Documentation="):
+                for tok in line.split("=", 1)[1].split():
+                    if tok.startswith("file://") and tok.endswith(".sh"):
+                        info["doc_sh"] = tok[len("file://"):]
+        elif section == "service":
+            if line.startswith("WorkingDirectory="):
+                info["working_dir"] = line.split("=", 1)[1].strip().strip('"')
+            elif line.startswith("ExecStart=") and not line.startswith("ExecStartPre="):
+                info["exec_line"] = line.split("=", 1)[1].strip()
+                try:
+                    argv = shlex.split(info["exec_line"])
+                except ValueError:
+                    argv = info["exec_line"].split()
+                if argv:
+                    info["exec_script"] = argv[0]
+                    info["exec_args"] = argv[1:]
+    return info
+
+
+def _compact_label(desc: str) -> str:
+    """把 unit Description 压缩为列表用短标签，失败原样返回。"""
+    if not desc:
+        return ""
+    label = re.sub(r"(?i)\s*dual-node\s+vllm.*$", "", desc)
+    label = re.sub(r"(?i)\s+service\s*$", "", label)
+    return label.strip() or desc.strip()
+
+
+def extract_launch_meta(text: str) -> dict:
+    """从启动链拼接文本中挖掘 {model, container, max_model_len}（尽力而为）。"""
+    model = ""
+    m = _RE_SERVED.findall(text)
+    if m:
+        model = m[-1]
+    else:
+        m = _RE_SERVED_ENV.findall(text)
+        if m:
+            model = m[-1]
+        else:
+            m = _RE_MODEL_ARG.findall(text)
+            if m:
+                model = m[-1]
+    container = ""
+    m = _RE_CONTAINER.findall(text)
+    if m:
+        container = m[0]
+    maxlen = ""
+    for a, b in _RE_MAXLEN.findall(text):
+        maxlen = a or b
+    return {"model": model, "container": container, "max_model_len": maxlen}
+
+
+def resolve_referenced_sh(text: str) -> list[str]:
+    """解析启动链文本中被引用的脚本绝对路径（含 $VAR/xxx.sh 形式，VAR 取自本文本赋值）。"""
+    found: list[str] = _RE_ABS_SH.findall(text)
+    var_map: dict[str, str] = {}
+    for raw in text.splitlines():
+        mm = _RE_VAR_DEF.match(raw.strip())
+        if mm:
+            var_map[mm.group(1)] = mm.group(2)
+    if not var_map:
+        return list(dict.fromkeys(found))
+    for var, base in var_map.items():
+        if not base:
+            continue
+        for token in _RE_VAR_REF.findall(text):
+            # token[1] 形如 "/launchers/x.sh"（含前导 /），直接拼接到 base 后
+            if token[0] == var and token[1].startswith("/"):
+                path = base.rstrip("/") + token[1]
+                if path not in found:
+                    found.append(path)
+    return list(dict.fromkeys(found))
+
+
+def _ssh(head: dict, ssh_cfg: dict, cmd: str, timeout: int = 30):
+    return ssh.run(head, cmd, timeout=timeout,
+                   connect_timeout=int(ssh_cfg.get("connect_timeout", 8)),
+                   batch_mode=bool(ssh_cfg.get("batch_mode", True)))
+
+
+def _cat_many(head: dict, ssh_cfg: dict, paths: list[str]) -> str:
+    """head 机一次 cat 多个文件（不存在的文件会报错，拼接后仍可挖掘）。"""
+    if not paths:
+        return ""
+    safe = " ".join(shlex.quote(p) for p in paths)
+    res = _ssh(head, ssh_cfg, f"cat {safe} 2>/dev/null || true", timeout=30)
+    return res.stdout or res.output or ""
+
+
+def _http_get_json(url: str, api_key: str, timeout: int = 6) -> list | dict | None:
+    """请求 vLLM OpenAI 兼容接口并解析 JSON（/v1/models 需要 api_key）。"""
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        r = requests.get(url, timeout=timeout, headers=headers)
+        if r.status_code != 200:
+            return None
+        return r.json()
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def parse_api_models(obj) -> list[dict]:
+    """把 /v1/models 响应规范化为档案列表（白名单字段）。"""
+    if not isinstance(obj, dict):
+        return []
+    out = []
+    for item in obj.get("data") or []:
+        if not isinstance(item, dict):
+            continue
+        out.append({k: item.get(k) for k in _MODEL_KEYS if k in item})
+    return out
+
+
+def fetch_api_models(base: str, api_key: str) -> list[dict]:
+    """直连局域网 API 拉取模型档案；失败返回 []。"""
+    if not base:
+        return []
+    obj = _http_get_json(f"{base.rstrip('/')}/v1/models", api_key)
+    return parse_api_models(obj)
+
+
+def _fetch_api_models_ssh(head: dict, ssh_cfg: dict, api_key: str) -> list[dict]:
+    """SSH 兜底：head 本地 curl /v1/models 取完整档案。"""
+    if not head:
+        return []
+    key = api_key or ""
+    cmd = ("curl -s --max-time 6 http://127.0.0.1:8888/v1/models "
+           f"-H 'Authorization: Bearer {key}' 2>/dev/null")
+    res = _ssh(head, ssh_cfg, cmd, timeout=20)
+    if not res.ok or not res.stdout:
+        return []
+    try:
+        return parse_api_models(json.loads(res.stdout))
+    except (ValueError, TypeError):
+        return []
+
+
+# 公开别名（vllm.py 的 SSH 兜底路径复用）
+fetch_api_models_ssh = _fetch_api_models_ssh
+
+
+def _unit_catalog_one(head: dict, ssh_cfg: dict, unit: str,
+                      override: dict | None) -> dict:
+    """挖掘单个 unit 的元数据（unit 片段 + 启动链脚本/env 文本）。"""
+    cat = _ssh(head, ssh_cfg, f"systemctl cat {unit} --no-pager 2>&1", timeout=30)
+    info = parse_unit_cat(cat.stdout or cat.output or "")
+    meta: dict = {"model": "", "container": "", "max_model_len": ""}
+
+    # 待读取文件：ExecStart 脚本 + Documentation .sh + ExecStart 形参中的 .env
+    paths: list[str] = []
+    if info["exec_script"].startswith("/") and not info["exec_script"].endswith(".service"):
+        paths.append(info["exec_script"])
+    if info["doc_sh"]:
+        paths.append(info["doc_sh"])
+    wd = info["working_dir"]
+    for arg in info["exec_args"]:
+        if arg.endswith(".env"):
+            if arg.startswith("/"):
+                paths.append(arg)
+            elif wd:
+                paths.append(f"{wd.rstrip('/')}/{arg}")
+    text = _cat_many(head, ssh_cfg, paths)
+    meta.update(extract_launch_meta(text))
+
+    # 若首轮未挖到模型/容器，沿引用脚本再跟读一层（有界）
+    if not (meta["model"] or meta["container"]) and text.strip():
+        extra = [p for p in resolve_referenced_sh(text)
+                 if p not in paths and p.startswith("/")]
+        if extra:
+            meta2 = extract_launch_meta(_cat_many(head, ssh_cfg, extra[:4]))
+            if not meta["model"]:
+                meta["model"] = meta2["model"]
+            if not meta["container"]:
+                meta["container"] = meta2["container"]
+            if not meta["max_model_len"]:
+                meta["max_model_len"] = meta2["max_model_len"]
+
+    # 旧单服务兼容键覆盖：config vllm.service 指向该 unit 时套用其 model/container
+    ov_model = (override or {}).get("model") or ""
+    ov_container = (override or {}).get("container_name") or ""
+    if ov_model:
+        meta["model"] = ov_model
+    if ov_container:
+        meta["container"] = ov_container
+    return {
+        "unit": unit,
+        "label": (override or {}).get("label") or _compact_label(info["desc"]) or unit,
+        "desc": info["desc"] or unit,
+        "model": meta["model"],
+        "container": meta["container"],
+        "max_model_len": meta["max_model_len"],
+        "default": bool((override or {}).get("default")),
+        "source": "discovered",
+    }
+
+
+def _config_overrides(cfg: dict) -> tuple[dict, dict]:
+    """config 覆盖层：{unit名: 条目} 与 旧单服务键映射（unit 名 -> {model, container}）。
+
+    返回 (unit_overrides, legacy)。legacy 为旧配置（vllm.service 单键）映射，
+    供兼容：旧键指向的 unit 优先补上 model/container。
+    """
+    overrides: dict = {}
+    legacy: dict = {}
+    vllm = cfg.get("vllm") or {}
+    for s in vllm.get("services") or []:
+        if isinstance(s, dict) and s.get("service"):
+            overrides[s["service"]] = s
+    svc = vllm.get("service") or ""
+    if svc:
+        legacy[svc] = {
+            "model": vllm.get("model", ""),
+            "container_name": vllm.get("container_name", ""),
+        }
+    return overrides, legacy
+
+
+def discover_units(head: dict, ssh_cfg: dict, pattern: str) -> list[str]:
+    """head 机 `systemctl list-unit-files '<pattern>'` → unit 名单（不带 enabled，见 discover_enabled）。"""
+    res = _ssh(head, ssh_cfg, f"systemctl list-unit-files '{pattern}' --no-pager 2>&1",
+               timeout=30)
+    if not res.ok and not res.stdout:
+        return []
+    return parse_unit_files(res.stdout or res.output or "")
+
+
+def discover_enabled(head: dict, ssh_cfg: dict, units: list[str]) -> dict:
+    """systemctl list-unit-files（限定名单）→ {unit: enabled: bool}。"""
+    if not units:
+        return {}
+    res = _ssh(head, ssh_cfg,
+               f"systemctl list-unit-files {' '.join(units)} --no-pager 2>&1",
+               timeout=30)
+    out = {u: False for u in units}
+    for ln in (res.stdout or res.output or "").splitlines():
+        p = ln.split()
+        if len(p) >= 2 and p[0].endswith(".service"):
+            out[p[0]] = (p[1] == "enabled")
+    return out
+
+
+def unit_active_states(head: dict, ssh_cfg: dict, units: list[str]) -> dict:
+    """批量 systemctl is-active；与名单顺序对齐，个别失败置 'unknown'。"""
+    if not units:
+        return {}
+    res = _ssh(head, ssh_cfg, f"systemctl is-active {' '.join(units)} 2>&1", timeout=30)
+    lines = [ln.strip() for ln in (res.stdout or res.output or "").splitlines()
+             if ln.strip()]
+    return {u: (lines[i] if i < len(lines) else "unknown")
+            for i, u in enumerate(units)}
+
+
+def _primary_of_group(group: list[dict]) -> dict:
+    """模型组内主承载服务：active > enabled(default 标记) > 表内第一个。"""
+    for u in group:
+        if u["active"] == "active":
+            return u
+    for u in group:
+        if u.get("default"):
+            return u
+    return group[0]
+
+
+def build_catalog(head: dict, ssh_cfg: dict, cfg: dict) -> dict:
+    """自动发现 vLLM 服务目录（单位列表 + 按模型去重的可切换列表 + 实时档案）。
+
+    返回结构（前端切换区/状态展示的数据源）：
+    {
+      "detected": bool,          # True=来自 systemd 实时发现；False=head 不可达回退配置表
+      "error": "",
+      "units": [{unit,label,desc,model,container,max_model_len,active,enabled,
+                 default,source}, ...],          # 服务视图（unit 粒度）
+      "models": [{model,label,unit,active,enabled,container,max_model_len,
+                  carriers,default}, ...],       # 模型视图（按模型 id 去重，用户切换粒度）
+      "active_unit": str,                        # 当前 active 的 unit（可能为空）
+      "api_models": [{id,root,max_model_len,owned_by,created}, ...],  # 运行中的实时档案
+      "api_model": str,                          # 兼容旧字段：首个运行模型 id
+      "ts": float,
+    }
+    """
+    vllm = cfg.get("vllm") or {}
+    pattern = vllm.get("unit_pattern") or DEFAULT_UNIT_PATTERN
+    overrides, legacy = _config_overrides(cfg)
+    out: dict = {
+        "detected": False, "error": "", "units": [], "models": [],
+        "active_unit": "", "api_models": [], "api_model": "", "ts": time.time(),
+    }
+
+    try:
+        units = discover_units(head, ssh_cfg, pattern)
+    except Exception as exc:  # noqa: BLE001 - SSH 层异常统一转 fallback
+        units = []
+        out["error"] = f"发现服务失败（SSH）: {exc}"
+    if not units:
+        # 无 unit 或 SSH 失败：回退到 config 服务表（标注 detected=False）
+        out["error"] = out["error"] or f"head 机未发现 {pattern} 服务"
+        table = _config_fallback(cfg)
+        out["units"] = table
+        out["models"] = _dedupe_models(table)
+        out["active_unit"] = next((u["unit"] for u in table
+                                   if u.get("active") == "active"), "")
+        return out
+
+    # 探测过程整体兜底：中途 SSH 抖动时不抛 500，转 config 回退并保留错误说明
+    try:
+        states = unit_active_states(head, ssh_cfg, units)
+        table: list[dict] = []
+        for unit in units:
+            rec = _unit_catalog_one(head, ssh_cfg, unit,
+                                    overrides.get(unit) or legacy.get(unit))
+            rec["active"] = states.get(unit, "unknown")
+            rec["enabled"] = False
+            table.append(rec)
+        # enabled 状态：同一 list-unit-files 口径再查一次（幂等只读）
+        try:
+            enabled_map = discover_enabled(head, ssh_cfg, units)
+            for rec in table:
+                rec["enabled"] = enabled_map.get(rec["unit"], False)
+        except Exception:  # noqa: BLE001 - enabled 只是展示位，失败不中断
+            pass
+
+        # 运行中的真实模型档案：active unit 有则 /v1/models（LAN 优先，SSH 兜底）
+        active_unit = next((u for u in table if u["active"] == "active"), None)
+        api_models: list[dict] = []
+        if active_unit is not None:
+            try:
+                api_models = fetch_api_models(vllm.get("api_base", ""),
+                                              vllm.get("api_key", ""))
+            except Exception:  # noqa: BLE001
+                api_models = []
+            if not api_models:
+                api_models = _fetch_api_models_ssh(head, ssh_cfg,
+                                                   vllm.get("api_key", ""))
+        out["api_models"] = api_models
+        if api_models:
+            out["api_model"] = api_models[0].get("id", "")
+            # 权威覆盖：把 active unit 的模型名/上下文长度修正为 /v1/models 实际值
+            active_unit["model"] = api_models[0].get("id", active_unit["model"])
+            active_unit["max_model_len"] = str(api_models[0].get("max_model_len", "")
+                                               or active_unit["max_model_len"])
+        out["active_unit"] = active_unit["unit"] if active_unit else ""
+        out["detected"] = True
+        out["units"] = table
+        out["models"] = _dedupe_models(table)
+        return out
+    except Exception as exc:  # noqa: BLE001 - 探测中途失败：不抛错，回退配置表
+        out["error"] = f"探测中断，显示配置记录: {exc}"
+        table = _config_fallback(cfg)
+        out["units"] = table
+        out["models"] = _dedupe_models(table)
+        out["active_unit"] = next((u["unit"] for u in table
+                                   if u.get("active") == "active"), "")
+        return out
+
+
+def _config_fallback(cfg: dict) -> list[dict]:
+    """head 不可达时的配置回退视图（service_table 语义，active/enabled 置 unknown）。"""
+    vllm = cfg.get("vllm") or {}
+    rows: list[dict] = []
+    services = vllm.get("services")
+    if isinstance(services, list) and services:
+        for i, s in enumerate(services):
+            if not isinstance(s, dict):
+                continue
+            svc = s.get("service") or ""
+            rows.append({
+                "unit": svc or f"svc{i}",
+                "id": s.get("id") or svc or f"svc{i}",
+                "label": s.get("label") or svc or f"svc{i}",
+                "desc": s.get("description", "") or s.get("label", "") or svc,
+                "model": s.get("model", ""),
+                "container": s.get("container_name", ""),
+                "max_model_len": "",
+                "active": "unknown", "enabled": "unknown",
+                "default": bool(s.get("default")),
+                "source": "config",
+            })
+    else:
+        svc = vllm.get("service") or "dspark-vllm.service"
+        rows.append({
+            "unit": svc,
+            "id": vllm.get("default_service") or "default",
+            "label": vllm.get("default_service") or svc.replace(".service", ""),
+            "desc": "",
+            "model": vllm.get("model", ""),
+            "container": vllm.get("container_name", ""),
+            "max_model_len": "",
+            "active": "unknown", "enabled": "unknown",
+            "default": True,
+            "source": "config",
+        })
+    return rows
+
+
+def _dedupe_models(table: list[dict]) -> list[dict]:
+    """按模型 id 去重为「可切换模型」列表：同模型多承载时取主承载服务。"""
+    groups: dict[str, list[dict]] = {}
+    order: list[str] = []
+    for u in table:
+        key = u.get("model") or f"__unit__:{u.get('unit')}"
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(u)
+    # 空模型名的 unit 各自成组，保证不会凭空消失
+    rows: list[dict] = []
+    for key in order:
+        group = groups[key]
+        primary = _primary_of_group(group)
+        rows.append({
+            "model": primary.get("model") or "",
+            "label": primary.get("label") or primary.get("unit") or "",
+            "unit": primary.get("unit") or "",
+            "active": primary.get("active", ""),
+            "enabled": bool(primary.get("enabled")),
+            "container": primary.get("container") or "",
+            "max_model_len": primary.get("max_model_len") or "",
+            "default": bool(primary.get("default")),
+            "carriers": len(group),
+            "source": primary.get("source", ""),
+        })
+    return rows
+
+
+def resolve_switch_target(catalog: dict, target: str) -> tuple[dict | None, str]:
+    """把切换请求的目标（unit 名 / 模型 id / config 服务 id）解析为目录中的 unit。
+
+    返回 (unit_record, error)；error 非空时 unit 为 None。
+    """
+    target = (target or "").strip()
+    if not target:
+        return None, "缺少目标（service 或 model）"
+    for u in catalog.get("units", []):
+        if u.get("unit") == target or u.get("id") == target:
+            return u, ""
+    for m in catalog.get("models", []):
+        if m.get("model") == target:
+            for u in catalog.get("units", []):
+                if u.get("unit") == m.get("unit"):
+                    return u, ""
+            return None, f"目标模型缺少承载服务: {target}"
+    return None, f"未找到可用目标: {target}"
+
+
+def service_table(cfg: dict) -> list[dict]:
+    """config 服务表规范化（旧单服务回退），与旧接口兼容。"""
+    return _config_fallback(cfg)
+
+
+def default_service(cfg: dict) -> dict | None:
+    """返回默认服务（config default 标记或表首项）；无表回退 None。"""
+    table = service_table(cfg)
+    for s in table:
+        if s.get("default"):
+            return s
+    return table[0] if table else None
