@@ -75,16 +75,180 @@ def _disk_metric(target) -> str | None:
     return f"disk_pct_{suffix or 'root'}"
 
 
+def _pct_value(raw) -> float | None:
+    """把使用率归一化为浮点数：`42%` / `42` / `42.0` → 42.0；异常 → None。"""
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    try:
+        return float(str(raw).strip().rstrip("%"))
+    except (TypeError, ValueError):
+        return None
+
+
 def _append_disk(dst, device_id: str, disk: dict) -> None:
-    """把单个磁盘挂载点的使用率（pct 列，形如 '12%'）写入内存/持久化存储。"""
-    metric = _disk_metric(disk.get("target"))
+    """把单个挂载点的使用率写入内存/持久化存储。
+
+    sparkDash 口径下挂载点字段名是 storage[].label、占比是 percentage（数字）。
+    """
+    metric = _disk_metric(disk.get("label") or disk.get("target"))
     if not metric:
         return
-    try:
-        pct = float(str(disk.get("pct", "")).strip().rstrip("%"))
-    except (TypeError, ValueError):
+    pct = _pct_value(disk.get("percentage", disk.get("pct")))
+    if pct is None:
         return
     dst.append(device_id, metric, pct)
+
+
+def _device_metrics(data: dict) -> dict[str, float | None]:
+    """把一次采集结果摊平成 {指标名: 数值}，供内存环缓冲与 SQLite 共用。
+
+    字段来源见 collector.parse_probe（sparkDash 口径）；值为 None 的项由
+    store.append 自行跳过，不会写进曲线。
+    """
+    cpu = data.get("cpu") or {}
+    gpu = data.get("gpu") or {}
+    ram = data.get("ram") or {}
+    umem = data.get("unifiedMemory") or {}
+    hw = data.get("hardware") or {}
+    gpower = gpu.get("power") or {}
+    vram = gpu.get("vram") or {}
+    throttle = gpu.get("throttle") or {}
+
+    fan = hw.get("fan")
+    if not isinstance(fan, (int, float)):
+        fan = None
+
+    storage = data.get("storage") or []
+    read_bps = sum(int(s.get("readSpeed") or 0) for s in storage)
+    write_bps = sum(int(s.get("writeSpeed") or 0) for s in storage)
+
+    metrics: dict[str, float | None] = {
+        "cpu_pct": cpu.get("usage"),
+        "cpu_temp": cpu.get("temperature"),
+        "cpu_power": cpu.get("draw"),
+        "gpu_util": gpu.get("usage"),
+        "gpu_temp": gpu.get("temperature"),
+        "gpu_power": gpower.get("draw"),
+        "gpu_power_limit": gpower.get("limit"),
+        "gpu_power_system": gpower.get("systemDraw"),
+        "gpu_vram_pct": vram.get("percentage"),
+        "gpu_vram_used": vram.get("used"),
+        "gpu_vram_total": vram.get("total"),
+        "gpu_sm_clock_pct": throttle.get("smClockPct"),
+        "mem_pct": ram.get("percentage"),
+        "mem_used": ram.get("used"),
+        "mem_total": ram.get("total"),
+        "umem_pct": umem.get("percentage"),
+        "umem_gpu": umem.get("gpuUsed"),
+        "umem_cpu": umem.get("cpuUsed"),
+        "umem_used": umem.get("used"),
+        "umem_available": umem.get("available"),
+        "disk_read_bps": read_bps if storage else None,
+        "disk_write_bps": write_bps if storage else None,
+        "fan_rpm": fan,
+        "nv_err": gpu.get("nvErrNoMemory"),
+    }
+
+    # 网络：每块物理网卡一组（动态前缀 net_*，历史查询白名单另行放行）
+    for iface in (data.get("network") or {}).get("interfaces") or []:
+        name = iface.get("name")
+        if not name:
+            continue
+        metrics[f"net_rx_{name}"] = iface.get("rxSpeed")
+        metrics[f"net_tx_{name}"] = iface.get("txSpeed")
+    return metrics
+
+
+def _device_status(dev_cfg: dict, data: dict | None) -> dict:
+    """sparkDash 风格的设备状态结构（Overview 卡片与设备详情共用）。
+
+    只保留前端渲染需要的摘要字段，避免把整份采集结果塞进卡片；
+    health 档位（ok/warn/critical/offline）由服务端一次算好，前端直接取用。
+    """
+    if not data or not data.get("online"):
+        return {"online": False, "health": "offline", "error": (data or {}).get("error")}
+
+    gpu = data.get("gpu") or {}
+    cpu = data.get("cpu") or {}
+    ram = data.get("ram") or {}
+    umem = data.get("unifiedMemory") or {}
+    throttle = gpu.get("throttle") or {}
+    storage = data.get("storage") or []
+    net = data.get("network") or {}
+    vram = gpu.get("vram") or {}
+
+    disk_pct = max([int(s.get("percentage") or 0) for s in storage], default=0)
+    nv_err = int(gpu.get("nvErrNoMemory") or 0)
+    ram_pct = int(ram.get("percentage") or 0)
+    umem_pct = int(umem.get("percentage") or 0)
+
+    # 档位判定。⚠️ 阈值必须贴合 DGX Spark 的真实运行形态：
+    # 统一内存 = host RAM 就是显存，权重常驻后 ram/umem 稳定在 95~96% 是
+    # **设计常态**（MEM_FRACTION_STATIC ≥ 0.944），不是异常。按通用 Linux 的
+    # "内存 ≥90% 告警"来判会让三台在服务正常时也全红，完全失去告警意义。
+    # 因此：内存类只在逼近极限（≥99%）才 critical，≥97% 才 warn。
+    if (throttle.get("active") or disk_pct >= 95
+            or ram_pct >= 99 or umem_pct >= 99):
+        health = "critical"
+    elif (float(cpu.get("temperature") or 0) >= 85 or float(gpu.get("temperature") or 0) >= 85
+          or ram_pct >= 97 or umem_pct >= 97
+          or disk_pct >= 90 or nv_err > 0):
+        health = "warn"
+    else:
+        health = "ok"
+
+    return {
+        "online": True,
+        "health": health,
+        "hostname": (data.get("sys") or {}).get("hostname") or dev_cfg.get("name", ""),
+        "role": dev_cfg.get("role", ""),
+        "uptime": (data.get("sys") or {}).get("uptime", ""),
+        "load": (data.get("sys") or {}).get("load", ""),
+        "cores": (data.get("sys") or {}).get("cores", 0),
+        "gpu": {
+            "name": gpu.get("name", ""),
+            "usage": gpu.get("usage", 0),
+            "temperature": gpu.get("temperature", 0),
+            "vramPct": vram.get("percentage", 0),
+            "vramUsed": vram.get("used", 0),
+            "vramTotal": vram.get("total", 0),
+            "power": (gpu.get("power") or {}).get("draw", 0),
+            "systemPower": (gpu.get("power") or {}).get("systemDraw", 0),
+            "processCount": len(gpu.get("processes") or []),
+        },
+        "cpu": {"usage": cpu.get("usage", 0), "temperature": cpu.get("temperature", 0),
+                "draw": cpu.get("draw", 0), "tdp": cpu.get("tdp", 0)},
+        "ram": {"used": ram.get("used", 0), "total": ram.get("total", 0),
+                "percentage": ram.get("percentage", 0)},
+        "unifiedMemory": {
+            "total": umem.get("total", 0), "gpuUsed": umem.get("gpuUsed", 0),
+            "cpuUsed": umem.get("cpuUsed", 0), "used": umem.get("used", 0),
+            "available": umem.get("available", 0), "percentage": umem.get("percentage", 0),
+            "oomRisk": umem.get("oomRisk", "low"),
+        },
+        "storage": [{"label": s.get("label", ""), "percentage": s.get("percentage", 0),
+                     "used": s.get("used", 0), "total": s.get("total", 0)}
+                    for s in storage],
+        "network": {
+            "primaryInterface": net.get("primaryInterface"),
+            "linkSpeedMbps": net.get("linkSpeedMbps"),
+            "rxSpeed": sum(int(i.get("rxSpeed") or 0) for i in net.get("interfaces") or []),
+            "txSpeed": sum(int(i.get("txSpeed") or 0) for i in net.get("interfaces") or []),
+        },
+        "throttle": {
+            "active": bool(throttle.get("active")),
+            "reason": throttle.get("reason", "ok"),
+            "detail": throttle.get("detail", ""),
+            "smClockPct": throttle.get("smClockPct"),
+        },
+        "nvErrNoMemory": nv_err,
+        "services": {
+            "vllm_active": (data.get("services") or {}).get("vllm_active"),
+            "managed_by": (data.get("services") or {}).get("vllm_managed_by"),
+        },
+    }
 
 
 def _is_known_metric(metric: str) -> bool:
@@ -238,6 +402,7 @@ def _tick() -> None:
     except Exception:  # noqa: BLE001 - 并行框架异常不退出
         pass
 
+    dev_by_id = {d.get("id"): d for d in devices_cfg}
     for did, data in results:
         online = bool(data.get("online"))
         with _lock:
@@ -249,26 +414,23 @@ def _tick() -> None:
                     "role": "", "online": online,
                     "power_auth": False, "data": data, "error": None}
             state["devices"][did]["error"] = data.get("error") if not online else None
+            # sparkDash 风格状态摘要（Overview 卡片与详情页共用）
+            state["devices"][did]["status"] = _device_status(
+                dev_by_id.get(did, {}), data if online else None)
         if not online:
             continue
-        cpu = data.get("cpu", {})
-        gpu = data.get("gpu", {})
-        mem = data.get("mem", {})
+        metrics = _device_metrics(data)
+        # CPU 温度：sparkDash 的传感器口径取不到值（0/None）时，回退 dgx-monitor
+        # 原有的 acpitz 热区最大值，避免老设备上温度曲线断档
+        if not metrics.get("cpu_temp"):
+            acpitz = data.get("hardware", {}).get("temps", {}).get("acpitz") or []
+            if acpitz:
+                metrics["cpu_temp"] = max(acpitz)
+                metrics["cpu_temp_acpitz"] = max(acpitz)
         # 内存 store（实时图表）：可靠性高，写失败仅影响本设备，不中断循环
-        store.append(did, "cpu_pct", cpu.get("pct"))
-        store.append(did, "gpu_util", gpu.get("util"))
-        store.append(did, "gpu_temp", gpu.get("temp"))
-        store.append(did, "gpu_power", gpu.get("power"))
-        # CPU 温度取 ACPI 热区最大值（与设备卡片展示口径一致）
-        acpitz = data.get("hardware", {}).get("temps", {}).get("acpitz") or []
-        if acpitz:
-            store.append(did, "cpu_temp", max(acpitz))
-        if mem.get("total"):
-            store.append(did, "mem_pct", round(mem["used"] / mem["total"] * 100, 1))
-        for iface, rates in data.get("net_rate", {}).items():
-            store.append(did, f"net_rx_{iface}", rates.get("rx_bps"))
-            store.append(did, f"net_tx_{iface}", rates.get("tx_bps"))
-        for disk in data.get("disk", []):
+        for name, value in metrics.items():
+            store.append(did, name, value)
+        for disk in data.get("storage") or []:
             _append_disk(store, did, disk)
         # 持久化到 SQLite：可能因文件锁/IO 等问题失败（如跨 Docker 挂载的
         # 'database is locked'）。必须 per-device 隔离：写第一台失败不能
@@ -276,18 +438,9 @@ def _tick() -> None:
         # 设备永远显示离线）。SQLite 写入线程通过内部锁串行化。
         try:
             cpa = rt.persist
-            cpa.append(did, "cpu_pct", cpu.get("pct"))
-            cpa.append(did, "gpu_util", gpu.get("util"))
-            cpa.append(did, "gpu_temp", gpu.get("temp"))
-            cpa.append(did, "gpu_power", gpu.get("power"))
-            if acpitz:
-                cpa.append(did, "cpu_temp", max(acpitz))
-            if mem.get("total"):
-                cpa.append(did, "mem_pct", round(mem["used"] / mem["total"] * 100, 1))
-            for iface, rates in data.get("net_rate", {}).items():
-                cpa.append(did, f"net_rx_{iface}", rates.get("rx_bps"))
-                cpa.append(did, f"net_tx_{iface}", rates.get("tx_bps"))
-            for disk in data.get("disk", []):
+            for name, value in metrics.items():
+                cpa.append(did, name, value)
+            for disk in data.get("storage") or []:
                 _append_disk(cpa, did, disk)
         except Exception:  # noqa: BLE001 - 持久化失败不中断采集循环
             pass
@@ -537,7 +690,7 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         rt = get_runtime()
         if rt is None:
             return jsonify({"error": "服务未就绪"}), 503
-        # 直接解析 JSON 字符串，保证 HTTP/HTTP 通道与 USB 推送的消息完全一致
+        # 直接解析 JSON 字符串，保证与 device_status 生成的载荷完全一致
         try:
             obj = json.loads(rt.fanboard.build_message())
         except Exception:  # noqa: BLE001
@@ -559,7 +712,8 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         请求体: {"mode":"manual"|"auto", "value":0-100}
           - "auto"   切回主板内置温控（自动转速）。
           - "manual" 切手动并设置固定风速 value（百分比 0-100）。
-        通过 head 机 USB 写手代理下发到主板；在后台任务中执行并记录进度。
+        直接调用板子自带的 HTTP API（见 dgx_monitor/fanboard.py）；在后台任务中
+        执行并记录进度。
         """
         rt = get_runtime()
         if rt is None:
@@ -661,9 +815,10 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
 
     @app.get("/api/persist/export.csv")
     def api_persist_export():
-        """导出持久化数据为 CSV（可多设备/多指标，按时间排序）。
-        参数: device_id、metric 可重复（device_id 用逗号分隔的列表参数）；
-        start/end 可选; 返回 text/csv，列: ts, device_id, metric, value。"""
+        """导出持久化数据为 CSV（可多设备/多指标）。
+        参数: device_id、metric 均可传逗号分隔的多值；start/end 可选；
+        limit 为**每个 (设备, 指标) 组合**的行数上限（默认 200000）。
+        返回 text/csv，列: ts, datetime, device_id, metric, value。"""
         rt = get_runtime()
         devices = [d for d in (request.args.get("device_id") or "").split(",") if d]
         metrics = [m for m in (request.args.get("metric") or "").split(",") if m]
@@ -683,21 +838,16 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         buf = io.StringIO()
         writer = _csv.writer(buf)
         writer.writerow(["ts", "datetime", "device_id", "metric", "value"])
-        remaining = limit
+        # limit 必须**按组合分别生效**。历史实现用一个全局 remaining 递减，
+        # 第一个 (设备, 指标) 取满后 remaining 归零，嵌套 break 直接把后面所有
+        # 组合都跳过——多选导出只出第一列数据，静默丢数据。
         for dev in devices:
             for met in metrics:
                 pts = rt.persist.series(dev, met, start_ts=start, end_ts=end,
-                                        limit=remaining)
+                                        limit=limit)
                 for ts, v in pts:
                     iso = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
                     writer.writerow([ts, iso, dev, met, v])
-                    remaining -= 1
-                    if remaining <= 0:
-                        break
-                if remaining <= 0:
-                    break
-            if remaining <= 0:
-                break
         from flask import Response
         return Response(buf.getvalue(), mimetype="text/csv",
                         headers={"Content-Disposition":
@@ -726,7 +876,7 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         # 容器名取「当前 active 服务」的自动发现结果（切换后不会取到旧容器）
         container = control_mod.active_container_name(rt.cfg, rt.devices_cfg, rt.ssh_cfg)
         if not container:
-            return jsonify({"error": "未发现正在运行的 vLLM 容器"}), 400
+            return jsonify({"error": "未发现正在运行的服务容器"}), 400
         cmd = f"docker logs --tail {lines} {container} 2>&1 || echo '容器不存在或未运行'"
         res = control_mod._ssh(head_cfg, rt.ssh_cfg, cmd, timeout=30)
         return jsonify({"logs": res.output, "returncode": res.returncode})

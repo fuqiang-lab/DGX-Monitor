@@ -23,3 +23,16 @@ fan_cap*.log
 spark02-log.txt
 控制台结果.txt
 诊断json.txt
+
+# 一次性排查脚本与临时工作目录（此前在根目录留过 _tmp_ls.txt、.probe-*.mjs
+# 和 5 个空的 .test*/.p[ytest]*tmp 目录，都是查完就该删的东西）
+_tmp_*
+.probe-*
+.ptmp*/
+.pytesttmp/
+.testtmp*/
+.testbaserun/
+
+# 本地配置备份（含明文密钥，比 config.json 本身更该挡住）
+config.json.bak*
+config*.bak-*

@@ -166,3 +166,172 @@ def test_unsupported_action_rejected():
     tasks = TaskManager()
     tid, err = vllm_control(make_cfg(), DEVICES, SSH_CFG, "explode", tasks)
     assert tid is None and "不支持" in err
+
+
+# ---------- 电源控制：失败必须上报为 failed（回归：静默失败） ----------
+
+def _run_power(monkeypatch, remote, device_id="spark01", action="reboot", cfg=None):
+    """执行一次设备电源操作并等待任务结束，返回最终任务记录。"""
+    from dgx_monitor.control import device_power
+    install(monkeypatch, remote)
+    tasks = TaskManager()
+    tid, err = device_power(cfg or make_cfg(), DEVICES, SSH_CFG, device_id, action, tasks)
+    assert err is None and tid is not None
+    for _ in range(400):
+        t = next(x for x in tasks.list() if x["id"] == tid)
+        if t["status"] != "running":
+            return t
+        time.sleep(0.005)
+    raise AssertionError("电源任务未在预期时间内结束")
+
+
+def test_device_power_failure_marked_failed_not_done(monkeypatch):
+    """命令真的失败时，任务必须是 failed。
+
+    历史 bug：_run() 把失败信息拼进返回字符串，而 TaskManager 只在抛异常时标 failed，
+    于是 HTTP 200 + status=done，前端弹「操作成功」——设备其实没关机（静默失败）。
+    """
+    remote = FakeRemote()
+    remote.power_stderr = "Failed to reboot system via logind: Access denied"
+    remote.power_rc = 1
+    t = _run_power(monkeypatch, remote)
+    assert t["status"] == "failed"
+    assert "Access denied" in t["message"]
+
+
+def test_device_power_success_marked_done(monkeypatch):
+    """命令成功时任务为 done，且消息里带「已触发」。"""
+    t = _run_power(monkeypatch, FakeRemote())
+    assert t["status"] == "done"
+    assert "已触发" in t["message"]
+
+
+def test_device_power_link_drop_counts_as_triggered(monkeypatch):
+    """reboot 会切断 SSH 会话（255 / Connection 类报错），这属于成功，不能判失败。"""
+    remote = FakeRemote()
+    remote.power_stderr = "ssh: connect to host: Connection closed by remote host"
+    remote.power_rc = 255
+    t = _run_power(monkeypatch, remote)
+    assert t["status"] == "done"
+    assert "已触发" in t["message"]
+
+
+def test_device_power_partial_failure_marked_failed(monkeypatch):
+    """多设备：只要有一台失败，整体就是 failed，且消息指明是哪一台。"""
+    remote = FakeRemote()
+    remote.power_fail_names = {"fq-spark-02"}
+    remote.power_stderr = "sudo: a password is required"
+    remote.power_rc = 1
+    t = _run_power(monkeypatch, remote, device_id="all", action="reboot")
+    assert t["status"] == "failed"
+    assert "fq-spark-02" in t["message"]
+
+
+def test_device_power_unauthorized_device_rejected_before_start(monkeypatch):
+    """未配置电源免密时，提交阶段就返回错误（不产生后台任务）。"""
+    from dgx_monitor.control import device_power
+    remote = FakeRemote()
+    remote.power_auth = False
+    install(monkeypatch, remote)
+    tasks = TaskManager()
+    tid, err = device_power(make_cfg(), DEVICES, SSH_CFG, "spark01", "reboot", tasks)
+    assert tid is None
+    assert "免密" in err
+    assert tasks.list() == []
+
+
+# ---------- 服务控制：失败同样必须上报为 failed ----------
+
+def test_vllm_control_failure_marked_failed(monkeypatch):
+    """服务启停命令失败时任务必须 failed（同样的静默失败回归）。"""
+    remote = install(monkeypatch, FakeRemote(active={"dspark-0731-stage.service": "active"}))
+    remote.fail_stop = True
+    tasks = TaskManager()
+    tid, err = vllm_control(make_cfg(), DEVICES, SSH_CFG, "stop", tasks)
+    assert err is None and tid is not None
+    for _ in range(400):
+        t = next(x for x in tasks.list() if x["id"] == tid)
+        if t["status"] != "running":
+            break
+        time.sleep(0.005)
+    assert t["status"] == "failed"
+    assert "失败" in t["message"]
+
+
+# ---------- 电源授权判定（回归：把 NOPASSWD: ALL 误判为未授权） ----------
+# 以下文本取自真实机器的 `sudo -n -l` 输出。
+
+# fq-dgx-03：只有宽泛的全量免密，没有点名的 systemctl reboot 行
+SUDOERS_ALL_03 = """\
+匹配 fq-dgx-03 上 fuqiang 的默认条目：
+    env_reset, mail_badpass, secure_path=/usr/local/sbin\\:/usr/local/bin\\:/usr/sbin\\:/usr/bin\\:/sbin\\:/bin\\:/snap/bin, use_pty
+
+用户 fuqiang 可以在 fq-dgx-03 上运行以下命令：
+    (ALL : ALL) ALL
+    (ALL) NOPASSWD: ALL
+"""
+
+# fq-dgx-01：setup-dgx-power.sh 安装的点名形态
+SUDOERS_NAMED_01 = """\
+匹配 fq-dgx-01 上 fuqiang 的默认条目：
+    env_reset, mail_badpass
+
+用户 fuqiang 可以在 fq-dgx-01 上运行以下命令：
+    (ALL) NOPASSWD: /usr/bin/systemctl reboot, /usr/bin/systemctl poweroff
+    (ALL) NOPASSWD: /usr/bin/systemctl start dspark-vllm.service
+"""
+
+# 需要密码的全量授权：不应判定为免密
+SUDOERS_ALL_WITH_PASSWORD = """\
+用户 fuqiang 可以在 host 上运行以下命令：
+    (ALL : ALL) ALL
+"""
+
+
+def test_power_auth_accepts_nopasswd_all():
+    """`(ALL) NOPASSWD: ALL` 已含 reboot/poweroff，必须判为已授权。
+
+    历史 bug：探测用 `grep 'systemctl (reboot|poweroff)'`，宽泛授权里没有该字面量，
+    于是 fq-dgx-03（实际能免密重启）被面板误报为「电源未授权」。
+    """
+    from dgx_monitor.control import power_auth_from_sudoers
+    assert power_auth_from_sudoers(SUDOERS_ALL_03) is True
+
+
+def test_power_auth_accepts_named_systemctl():
+    """点名 reboot/poweroff 的精确授权仍要认（setup-dgx-power.sh 形态）。"""
+    from dgx_monitor.control import power_auth_from_sudoers
+    assert power_auth_from_sudoers(SUDOERS_NAMED_01) is True
+
+
+def test_power_auth_rejects_password_required():
+    """`(ALL : ALL) ALL` 不含 NOPASSWD —— 仍要输密码，不能判为已授权。"""
+    from dgx_monitor.control import power_auth_from_sudoers
+    assert power_auth_from_sudoers(SUDOERS_ALL_WITH_PASSWORD) is False
+
+
+def test_power_auth_rejects_empty_and_unrelated():
+    """空输出、报错文本、无关命令的免密都不算电源已授权。"""
+    from dgx_monitor.control import power_auth_from_sudoers
+    assert power_auth_from_sudoers("") is False
+    assert power_auth_from_sudoers("sudo: a password is required") is False
+    assert power_auth_from_sudoers(
+        "    (ALL) NOPASSWD: /usr/bin/systemctl status foo.service") is False
+    # 有 NOPASSWD 但只覆盖别的命令
+    assert power_auth_from_sudoers(
+        "    (ALL) NOPASSWD: /usr/bin/docker ps") is False
+
+
+def test_check_power_auth_uses_unfiltered_sudoers_output(monkeypatch):
+    """check_power_auth 不得再依赖远端 grep 过滤（否则会滤掉 NOPASSWD: ALL）。"""
+    from dgx_monitor import control as ctl
+    seen = {}
+
+    def fake_run(host, cmd, **kw):
+        seen["cmd"] = cmd
+        from dgx_monitor.ssh import SSHResult
+        return SSHResult(0, SUDOERS_ALL_03, "")
+
+    monkeypatch.setattr(ctl.ssh, "run", fake_run)
+    assert ctl.check_power_auth(DEVICES[0], SSH_CFG) is True
+    assert "grep" not in seen["cmd"]

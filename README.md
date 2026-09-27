@@ -1,6 +1,6 @@
 # DGX Spark 集群监控仪表盘 (dgx-monitor)
 
-用于监控 DGX Spark Cluster 上的系统资源与 DeepSeek vLLM 服务，并支持远程控制（设备重启/关机、vLLM 启停）。运行于 Windows 管理机，通过 SSH（paramiko 密码/密钥，兼容 NVIDIA Sync 免密回退）采集与控制。**支持任意数量的设备**（2 台及以上均可，添加/删除无需改代码）。
+用于监控 DGX Spark Cluster 上的系统资源与推理服务（**vLLM / SGLang 自动识别**，当前部署为 SGLang + DeepSeek-V4.1-Flash），并支持远程控制（设备重启/关机、服务启停）。运行于 Windows 管理机，通过 SSH（paramiko 密码/密钥，兼容 NVIDIA Sync 免密回退）采集与控制。**支持任意数量的设备**（2 台及以上均可，添加/删除无需改代码）。
 
 ## 功能
 
@@ -8,9 +8,10 @@
 |---|---|
 | 设备监控 | CPU/内存、GPU（温度/利用率/功耗/显存）、磁盘、网络速率（fabric 200GbE + WiFi）、硬件温度卡（CPU/GPU/SSD/网卡/WiFi，超阈值标红）、全量进程页（按设备动态分列，支持按 CPU/MEM 排序） |
 | vLLM 监控 | `/health` 状态、版本、运行/等待请求数、prompt tokens 累计、生成/输入(prefill)速率、KV 占用、Prefix 缓存命中率、TTFT/E2E 延迟、容器状态、实时日志 |
-| 实时图表 | CPU/GPU 利用率、内存/硬盘使用率、GPU 功耗、fabric 与有线/WiFi 网络吞吐、设备温度、vLLM 请求数与 **Token 生成速率**（tok/s）等曲线；设置页可勾选仪表盘显示哪些图表 |
-| 设备控制 | 一键关机/一键重启（先停 vLLM → 按 worker→head 顺序）、各设备单独重启/关机（需设备端电源免密 sudo） |
-| vLLM 控制 | **自动发现** head 机 vLLM systemd 服务与承载模型（启动链挖掘，无需手填），控制区按模型列出可切换项（互斥：共用 GPU 与 8888 端口，同刻仅一个）、启动/重启/停止（head 机 `systemctl`，冷启动约 6-13 分钟，后台任务显示进度）；顶部卡片实时展示运行中模型的档案（id / 检查点路径 / 上下文长度，来自 `/v1/models`） |
+| 实时图表 | CPU/GPU 利用率、内存/硬盘使用率、GPU 功耗、fabric 与有线/WiFi 网络吞吐、设备温度、服务请求数与 **Token 生成速率**（tok/s）等曲线；设置页可勾选仪表盘显示哪些图表 |
+| 历史数据 | `/history` 页查询持久化指标（SQLite），设备/指标**均可多选**并按逗号分隔导出 CSV（多选作用于导出，查询取第一项）；`limit` 按每个「设备 × 指标」组合分别生效 |
+| 设备控制 | 一键关机/一键重启（先停服务 → 按 worker→head 顺序）、各设备单独重启/关机（需设备端电源免密 sudo） |
+| 服务控制 | **自动发现** head 机推理服务 systemd unit 与承载模型（启动链挖掘，无需手填），控制区按模型列出可切换项（互斥：共用 GPU 与 8888 端口，同刻仅一个）、启动/重启/停止（已授权走 `systemctl`、未授权回退服务自带 `svc.sh`，冷启动约 6-13 分钟，后台任务显示进度）；顶部卡片实时展示运行中模型的档案（id / 检查点路径 / 上下文长度，来自 `/v1/models`） |
 | FanBoard 风扇控制 | 直接调用板子局域网 HTTP API 下发**手动调速/自动温控**、读取实时风扇状态；并可把 A/B 状态经 `/api/fanboard/status` 供给板子轮询 |
 | 配置 | 内置配置页 `/settings`：运行时编辑主机地址/SSH 用户名密码/vLLM/图表显示等，保存后**热应用**（免重启） |
 
@@ -68,6 +69,11 @@ docker compose up -d --build    # 首次构建并后台启动
   只读挂载到 `/nvsync`。entrypoint 启动时将其复制到容器可写层 `/root/.ssh`、
   修正权限（目录 700/私钥与 config 600，Windows 挂载默认 777 会被 OpenSSH 拒绝）、
   并把 `DGX-Spark0x` 别名与 Windows 绝对路径重写为容器内路径——`alias` 免密模式开箱即用。
+- ⚠️ **compose 里必须用 `${USERPROFILE}/.ssh` 而不是 `${HOME}/.ssh`**：Docker Desktop
+  在 Windows 上**不设置 `HOME`**（PowerShell 里 `$HOME` 也常为空），`${HOME}/.ssh` 会被
+  解析成不存在的 `/.ssh` 而挂成一个空目录 → 容器内没有 `known_hosts` → 全部设备
+  `Host key verification failed`。entrypoint 另会写入 `Host *` +
+  `StrictHostKeyChecking accept-new` 作为兜底（与 paramiko 的 AutoAddPolicy 一致）。
 
 ### 日常运维
 
@@ -83,7 +89,7 @@ docker compose ps               # 状态（含 HEALTHCHECK）
 
 - **镜像加速**：Docker Hub 直连失败时，在 `~/.docker/daemon.json` 配置国内镜像加速器
   （如 `https://docker.1ms.run`、`https://docker.m.daocloud.io`）后重启 Docker Desktop 再构建。
-- **环境变量依赖**：compose 中 `${HOME}` / `${LOCALAPPDATA}` 取自当前 Windows 用户，换机器/用户需相应调整。
+- **环境变量依赖**：compose 中 `${USERPROFILE}` / `${LOCALAPPDATA}` 取自当前 Windows 用户，换机器/用户需相应调整。**不要用 `${HOME}`**（Windows 上通常为空，见上一条）。
 - 容器内固定监听 `0.0.0.0`（`app.py --host 0.0.0.0`），由 compose 映射到宿主机端口。
 
 ## 配置说明 (config.json)
@@ -99,10 +105,11 @@ docker compose ps               # 状态（含 HEALTHCHECK）
 | `dashboard.charts` | 仪表盘显示的图表 id 列表（缺省全部）。在设置页「📊 图表显示」勾选，保存后立即生效 |
 | `devices[i]` | 每台设备（**可配置任意数量**）：`id`/`name`/`role`(head/worker)/`host`(IP)/`port`/`user`/`password`（留空=密钥免密）/`alias`(免密回退别名) |
 | `fanboard` | FanBoard 上报与控制（可选）：`enabled`/`base_url`(板子 HTTP 地址，默认 `http://fanboard-cdb4.local`)/`fan_id`(实际风扇，默认 fan1)/`timeout`/`poll_interval_s`/`device_map`(A/B 映射)/`thermal_defaults`(调速默认载荷) |
-| `vllm.api_base` | vLLM API 地址（head 机局域网 IP）；运行中模型的档案（id/root/上下文长度）实时取自 `/v1/models` |
+| `vllm.api_base` | 推理服务 API 地址（head 机局域网 IP）；运行中模型的档案（id/root/上下文长度）实时取自 `/v1/models` |
 | `vllm.api_key` | API Key（/v1/* 鉴权，健康检查免鉴权） |
-| `vllm.head_device` | head 设备 id（控制/状态查询在此设备执行 systemctl） |
-| `vllm.unit_pattern` | **自动发现**的 systemd unit 前缀（默认 `dspark-*`；head 机 `systemctl list-unit-files` 按此过滤） |
+| `vllm.head_device` | head 设备 id（控制/状态查询在此设备执行；未命中时自动回退第一个 `role=head` 的设备） |
+| `vllm.unit_pattern` | **自动发现**的 systemd unit 通配，支持**逗号分隔多个**（默认 `dspark-*,dsv41*`；head 机 `systemctl list-unit-files` 按此过滤）。命名不同的服务必须都列上，否则会漏掉真正在跑的那个 |
+| `vllm.engine` | 推理引擎：`auto`（默认，自动探测）/`vllm`/`sglang`。自动探测依据 `/metrics` 前缀 → `/get_server_info` 特征字段 → `/version` → 启动链镜像名；面板标题与指标口径据此显示 |
 | `vllm.services[]` | **可选覆盖层**：不再需要维护服务/模型清单（head 自动发现），仅当想覆盖某 unit 的展示字段（`label`/`description`/`container_name`/`model` 提示）时配置；每项 `service` 为 systemd 服务名（须带 `.service` 后缀），与发现的 unit 同名即命中。设置页保存不会删除该覆盖层 |
 
 > 模型/服务均为**自动探测**：候选服务 = head 机匹配 `unit_pattern` 的 systemd unit；
@@ -110,6 +117,21 @@ docker compose ps               # 状态（含 HEALTHCHECK）
 > 运行中服务的模型档案以 `/v1/models` 实时响应为准。无需手填「当前运行模型」。
 > 同一模型 id 被多个服务承载时，切换自动选 active → default → enabled 优先的承载服务。
 > 旧单服务键（`model`/`service`/`container_name`）仍被兼容读取，仅用于回退/覆盖提示。
+
+**引擎无关（vLLM / SGLang）**：面板不假设跑的是 vLLM —— 实际引擎自动探测，
+卡片与控制面板的标题、按钮文案、指标口径说明全部按探测结果渲染。SGLang 的
+Prometheus 指标前缀是 `sglang:`（且需 `--enable-metrics` 才暴露 `/metrics`），
+两套前缀在 `dgx_monitor/vllm.py` 里映射到同一组输出键。
+
+**服务控制的三种方式**（`control.unit_control_plan` 自动选择）：
+
+1. unit 已配 sudo 免密 → `sudo systemctl {action} <unit>`
+2. 未配免密但 unit 目录里有自带脚本（如 `dsv41.service` 的 `svc.sh`）→
+   `cd <dir> && ./svc.sh {action}`（以服务用户身份执行，不需要 root）
+3. 两者都没有 → 面板禁用按钮并给出可直接执行的 sudoers 配置命令
+
+> `/metrics` 返回 404（SGLang 未开 `--enable-metrics`）时，卡片会显示
+> 「⚠ 指标未启用」并说明原因，而不是留下一片 `-`。
 
 **SSH 认证**（paramiko，支持通用 IP+用户名+密码）：
 - 配置了 `host` + `password` → 走 paramiko 密码认证
@@ -133,8 +155,10 @@ docker compose ps               # 状态（含 HEALTHCHECK）
 ## 权限要求
 
 1. **SSH 连接**：配 `host`+`password` 即可（paramiko）；或用 SSH 密钥/系统别名。
-2. **vLLM 控制**：head 机配置 `/etc/sudoers.d/vllm`
-   （`systemctl start/stop/status/restart` 三个 `dspark-*.service` 与 `docker` 容器清理免密）。
+2. **服务控制**：head 机配置 `/etc/sudoers.d/vllm`
+   （`systemctl start/stop/status/restart` 各服务 unit 与 `docker` 容器清理免密）。
+   未进 sudoers 的 unit（如 `dsv41.service`）若其目录自带 `svc.sh`，面板会自动改用
+   脚本直控（免 root）；两者都没有时按钮禁用并提示要执行的 sudoers 命令。
 3. **设备电源控制**：各设备配置 `/etc/sudoers.d/dgx-power`
    （`systemctl reboot/poweroff` 免密）。未配置时面板按钮禁用并提示。
 
@@ -239,7 +263,7 @@ FanBoard 板子已连入局域网，自带 **HTTP API**（无鉴权），基础�
 ## 测试
 
 ```bash
-python -m pytest tests/    # 解析逻辑 + API 路由 + 配置校验 单测
+python -m pytest tests/    # 解析逻辑 + API 路由 + 配置校验 单测（190 项，全部离线）
 ```
 
 ## 项目结构
@@ -261,12 +285,14 @@ dgx-monitor/
 │   ├── vllm.py               # vLLM /health /v1/models /metrics 监控（局域网直连 + SSH 兜底）
 │   ├── discover.py           # vLLM 服务/模型自动发现（systemd unit + 启动链挖掘 + 按模型去重）
 │   ├── control.py            # 电源/vLLM 控制（后台任务；切换目标由 discover 目录解析）
-│   ├── fanboard.py           # FanBoard 聚合上报 + 风扇调速（HTTP + TCP 双通道）
-│   └── store.py              # 历史指标环形缓冲
-├── static/                   # 前端（原生 JS + 本地化 ECharts）
+│   ├── engine.py             # 推理引擎判定（vLLM / SGLang，唯一判定入口）
+│   ├── fanboard.py           # FanBoard 聚合上报 + 风扇调速（直连板子 HTTP API）
+│   └── store.py              # 历史指标环形缓冲 + SQLite 持久化
+├── static/                   # 前端（原生 JS + 手写 SVG sparkline，无图表库/无构建）
 │   ├── index.html            # 仪表盘主页
 │   ├── charts.js             # 图表清单（仪表盘显隐 & 设置页勾选共用）
 │   ├── settings.html/.js     # 配置页（编辑并热应用，含图表显示选项）
+│   ├── history.html/.js      # 历史数据查询与 CSV 导出（支持多设备/多指标）
 │   └── processes.html/.js    # 全量进程并排页（可排序）
 ├── scripts/setup-dgx-power.sh
 ├── scripts/fanboard-serial-capture.py  # FanBoard 串口离线抓帧探测（选装，root）

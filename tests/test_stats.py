@@ -133,25 +133,27 @@ def test_token_stats_vllm_gone_keeps_avg_none(monkeypatch, flask_app):
 
 
 def test_tick_stores_cpu_gpu_temp_history(monkeypatch, flask_app):
-    """温度曲线数据源：cpu_temp 取 acpitz 最大值、gpu_temp 取 GPU 温度。"""
+    """温度曲线数据源：gpu_temp 取 gpu.temperature；cpu.temperature 缺失时
+    回退 hardware.temps.acpitz 最大值（GB10 无 coretemp 的常见情况）。"""
     rt = app_mod.get_runtime()
     clock = {"t": 1000.0}
 
     def fake_collect():
         return {
             "online": True,
-            "cpu": {"pct": 10.0},
-            "gpu": {"temp": 52.0, "util": 5.0},
-            "mem": {"total": 1000, "used": 400},
+            "cpu": {"usage": 10.0},                       # 无传感器温度
+            "gpu": {"temperature": 52.0, "usage": 5.0},
+            "ram": {"percentage": 40.0, "used": 400, "total": 1000},
             "hardware": {"temps": {"acpitz": [61.0, 63.5]}},
-            "net_rate": {},
+            "network": {"interfaces": []},
         }
 
     monkeypatch.setattr(rt.collectors["spark01"], "collect", fake_collect)
-    # spark02 无 acpitz 温度数据（在线但缺少温度来源）
+    # spark02 无温度数据（在线但缺少温度来源）
     monkeypatch.setattr(rt.collectors["spark02"], "collect",
                         lambda: {"online": True, "cpu": {}, "gpu": {},
-                                 "mem": {}, "hardware": {"temps": {}}, "net_rate": {}})
+                                 "ram": {}, "hardware": {"temps": {}},
+                                 "network": {"interfaces": []}})
     monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", lambda *a, **k: {
         "reachable": False, "metrics": {}})
     monkeypatch.setattr("dgx_monitor.collector.ssh.run",
@@ -170,29 +172,29 @@ def test_tick_stores_cpu_gpu_temp_history(monkeypatch, flask_app):
 
 
 def test_tick_stores_disk_and_gpu_power(monkeypatch, flask_app):
-    """硬盘使用率（/、/srv）与 GPU 功耗曲线数据源：同时落内存与 SQLite。"""
+    """挂载点使用率（/、/srv）与 GPU 功耗曲线数据源：同时落内存与 SQLite。"""
     rt = app_mod.get_runtime()
     clock = {"t": 1000.0}
 
     def fake_collect():
         return {
             "online": True,
-            "cpu": {"pct": 10.0},
-            "gpu": {"temp": 52.0, "util": 5.0, "power": 41.5},
-            "mem": {"total": 1000, "used": 400},
+            "cpu": {"usage": 10.0, "temperature": 61.0},
+            "gpu": {"temperature": 52.0, "usage": 5.0, "power": {"draw": 41.5}},
+            "ram": {"percentage": 40.0, "used": 400, "total": 1000},
             "hardware": {"temps": {"acpitz": [61.0]}},
-            "disk": [
-                {"target": "/", "size": 1, "used": 1, "avail": 1, "pct": "42%"},
-                {"target": "/srv", "size": 1, "used": 1, "avail": 1, "pct": "87%"},
+            "storage": [
+                {"label": "/", "used": 1, "total": 1, "percentage": 42},
+                {"label": "/srv", "used": 1, "total": 1, "percentage": 87},
             ],
-            "net_rate": {},
+            "network": {"interfaces": []},
         }
 
     monkeypatch.setattr(rt.collectors["spark01"], "collect", fake_collect)
     monkeypatch.setattr(rt.collectors["spark02"], "collect",
                         lambda: {"online": True, "cpu": {}, "gpu": {},
-                                 "mem": {}, "hardware": {"temps": {}},
-                                 "disk": [], "net_rate": {}})
+                                 "ram": {}, "hardware": {"temps": {}},
+                                 "storage": [], "network": {"interfaces": []}})
     monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", lambda *a, **k: {
         "reachable": False, "metrics": {}})
     monkeypatch.setattr("dgx_monitor.collector.ssh.run",

@@ -171,18 +171,38 @@ API_MODELS_JSON = (
     '"parent":null,"max_model_len":1048576,"permission":[]}]}'
 )
 
+# `sudo -n -l` 的真实输出形态：控制层据此判断 unit 是否免密（见 control.check_systemctl_auth）
+SUDOERS_TEXT = """\
+User fuqiang may run the following commands on fq-dgx-01:
+    (ALL) NOPASSWD: /usr/bin/systemctl reboot, /usr/bin/systemctl poweroff
+    (ALL) NOPASSWD: /usr/bin/systemctl start dspark-0731-stage.service, /usr/bin/systemctl stop dspark-0731-stage.service, /usr/bin/systemctl status dspark-0731-stage.service, /usr/bin/systemctl restart dspark-0731-stage.service
+    (ALL) NOPASSWD: /usr/bin/systemctl start dspark-vision.service, /usr/bin/systemctl stop dspark-vision.service, /usr/bin/systemctl status dspark-vision.service, /usr/bin/systemctl restart dspark-vision.service
+    (ALL) NOPASSWD: /usr/bin/systemctl start dspark-vllm.service, /usr/bin/systemctl stop dspark-vllm.service, /usr/bin/systemctl status dspark-vllm.service, /usr/bin/systemctl restart dspark-vllm.service
+"""
+
 
 class FakeRemote:
     """假 head 机：按命令返回预设响应并记录调用（(host, command, timeout)）。"""
 
     def __init__(self, active: dict | None = None, api_key: str = "",
-                 fail_all: bool = False, empty_units: bool = False):
+                 fail_all: bool = False, empty_units: bool = False,
+                 sudo_authorized: bool = True):
         self.calls: list[tuple] = []
         self.active = active or {}     # {unit: "active"|"inactive"|...}
         self.api_key = api_key
         self.fail_all = fail_all       # 全部命令抛错（模拟 head 完全不可达）
         self.empty_units = empty_units  # unit 清单为空（模拟未发现匹配 unit）
         self.fail_start = False        # sudo systemctl start 失败开关
+        self.fail_stop = False         # sudo systemctl stop 失败开关
+        # unit 是否已配 sudo 免密（False 时模拟 dsv41.service 这类没进 sudoers 的服务）
+        self.sudo_authorized = sudo_authorized
+        # --- 设备电源控制（sudo systemctl reboot|poweroff）的模拟开关 ---
+        self.power_auth = True         # 电源免密是否已配（预检结果）
+        self.power_rc = 0              # 电源命令退出码
+        self.power_stderr = ""         # 电源命令 stderr
+        self.power_fail_names: set[str] = set()  # 指定设备名失败（多设备部分失败用）
+        # 服务自带的用户级控制脚本（脚本直控回退路径用）；key 为 unit 同目录
+        self.svc_scripts: dict[str, str] = {}
         self.enabled_state = {         # list-unit-files 第二列
             "dspark-0731-stage.service": "enabled",
             "dspark-vision.service": "disabled",
@@ -218,6 +238,24 @@ class FakeRemote:
                     continue
                 texts.append(FILE_CATS.get(tok, ""))
             return SSHResult(0, "\n".join(texts), "")
+        # --- 控制授权预检 ---
+        # 电源预检：check_power_auth 现在拿 `sudo -n -l` 全量输出，在本地判断
+        # （不再远端 grep，否则会滤掉 `(ALL) NOPASSWD: ALL` 而被误判为未授权）。
+        # power_auth=False 时返回「需密码的 ALL」，模拟真的没配免密的机器。
+        if cmd.startswith("sudo -n -l"):
+            if self.power_auth is False and "grep" not in cmd:
+                return SSHResult(0, "用户 fuqiang 可以在 host 上运行以下命令：\n"
+                                    "    (ALL : ALL) ALL\n", "")
+            if "grep" in cmd:
+                # 旧命令形态的兼容模拟（仅用于验证不再依赖它）
+                return SSHResult(0, SUDOERS_TEXT if self.power_auth else "", "")
+            if not self.sudo_authorized:
+                return SSHResult(1, "", "sudo: a password is required")
+            return SSHResult(0, SUDOERS_TEXT, "")
+        # 服务自带控制脚本探测（discover 判断能否脚本直控）
+        if cmd.startswith("ls ") and cmd.rstrip().endswith("svc.sh"):
+            path = cmd.split()[1]
+            return SSHResult(0, path if path in self.svc_scripts else "", "")
         # --- 控制 ---
         if "v1/models" in cmd:
             return SSHResult(0, API_MODELS_JSON, "")
@@ -226,7 +264,15 @@ class FakeRemote:
                 return SSHResult(1, "", "start failed")
             return SSHResult(0, "", "")
         if cmd.startswith("sudo systemctl stop"):
+            if self.fail_stop:
+                return SSHResult(1, "", "stop failed")
             return SSHResult(0, "", "")
+        # 设备电源：按 power_rc/power_stderr 返回，可按设备名构造部分失败
+        if cmd.startswith(("sudo systemctl reboot", "sudo systemctl poweroff")):
+            name = host.get("name") if isinstance(host, dict) else str(host)
+            if name in self.power_fail_names:
+                return SSHResult(1, "", "sudo: a password is required")
+            return SSHResult(self.power_rc, "", self.power_stderr)
         if "docker ps -aq" in cmd:
             return SSHResult(0, "", "")
         return SSHResult(0, "", "")

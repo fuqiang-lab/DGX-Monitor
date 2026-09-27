@@ -57,8 +57,13 @@ def device_ip(dev_cfg: dict) -> str:
 
 
 def mem_pct(dev_data: dict) -> float | None:
-    """从设备采集 data 计算内存占用百分比。"""
-    mem = (dev_data or {}).get("mem") or {}
+    """从设备采集 data 计算内存占用百分比。
+
+    ⚠️ 口径是 sparkDash 结构：内存域字段名是 `ram`（**不是 `mem`**），
+    见 collector.parse_probe / AGENTS.md 的字段表。早期版本读 `mem` 时
+    实际总是取到 None，主板侧内存一栏恒为空，温控曲线里 mem 权重形同虚设。
+    """
+    mem = (dev_data or {}).get("ram") or {}
     total = mem.get("total")
     used = mem.get("used")
     if not total or used is None:
@@ -76,6 +81,11 @@ def device_status(host_label: str, dev_cfg: dict, dev_data: dict,
     host_label: 主板展示的主机标签（"A" / "B"）。
     返回字段与独立部署脚本 fanboard_agent.py 一致（host/ip/cpu/gpu/mem/power/
     gpu_temp 等），板子轮询 `/api/fanboard/status` 后自行归入其 hosts[]。
+
+    ⚠️ 字段全部取自 sparkDash 口径（collector.parse_probe 的输出）：
+    `cpu.usage` / `gpu.usage` / `ram` / `gpu.power.draw` / `gpu.temperature`。
+    旧口径的 `cpu.pct` / `gpu.util` / `gpu.power`（裸数字）/ `gpu.temp` / `mem`
+    已废弃，读它们只会得到 None —— 上报给主板的数值会整片缺失。
     """
     d = dev_data or {}
     gpu = d.get("gpu") or {}
@@ -83,13 +93,13 @@ def device_status(host_label: str, dev_cfg: dict, dev_data: dict,
     ip = device_ip(dev_cfg)
     if ip:
         entry["ip"] = ip
-    cpu = (d.get("cpu") or {}).get("pct")
+    cpu = (d.get("cpu") or {}).get("usage")
     if cpu is not None:
         try:
             entry["cpu"] = round(float(cpu), 1)
         except (TypeError, ValueError):
             pass
-    gpu_util = gpu.get("util")
+    gpu_util = gpu.get("usage")
     if gpu_util is not None:
         try:
             entry["gpu"] = round(float(gpu_util), 1)
@@ -98,13 +108,17 @@ def device_status(host_label: str, dev_cfg: dict, dev_data: dict,
     m = mem_pct(d)
     if m is not None:
         entry["mem"] = m
-    power = gpu.get("power")
+    # GPU 功耗：新口径下是 gpu.power.draw（dict）。旧口径的 gpu.power 是裸数字，
+    # 这里不兼容它（避免把废弃口径又读回来），但必须容忍它是数字而不抛异常——
+    # 采集侧万一给出异常结构，不能把整个上报打挂。
+    power_src = gpu.get("power")
+    power = power_src.get("draw") if isinstance(power_src, dict) else None
     if power is not None:
         try:
             entry["power"] = round(float(power), 1)
         except (TypeError, ValueError):
             pass
-    gpu_temp = gpu.get("temp")
+    gpu_temp = gpu.get("temperature")
     if gpu_temp is not None:
         try:
             entry["gpu_temp"] = round(float(gpu_temp), 1)
@@ -374,8 +388,3 @@ class FanboardReporter:
 
     def close(self) -> None:
         """HTTP 无长连接，无需清理。保留接口一致性。"""
-
-
-def make_reporter(cfg: dict, state: dict) -> FanboardReporter:
-    """工厂：按配置创建上报器实例（仅供热应用时重建）。"""
-    return FanboardReporter(cfg, state)

@@ -17,7 +17,10 @@ services:
       # static/ 前端文件只读挂载：改前端无需重建镜像，刷新即生效
       - ./static:/app/static:ro
       # SSH 密钥/known_hosts（Windows 挂载默认 777，entrypoint 会修正权限）
-      - ${HOME}/.ssh:/host-ssh:ro
+      # 注意：Windows 上 Docker Desktop 不设置 HOME（PowerShell 里 $HOME 也可能为空），
+      # 用 ${HOME} 会解析成不存在的 "/.ssh" 而挂成空目录 → 容器内没有 known_hosts
+      # → SSH 报 "Host key verification failed"。故改用 USERPROFILE。
+      - ${USERPROFILE}/.ssh:/host-ssh:ro
       # NVIDIA Sync 生成的 SSH 别名配置（DGX-Spark0x，含 nvsync.key），entrypoint 合并进容器 ssh config
       - "${LOCALAPPDATA}/NVIDIA Corporation/Sync/config:/nvsync:ro"
     environment:

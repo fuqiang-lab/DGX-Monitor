@@ -38,6 +38,19 @@ for l in lines:
                   .replace('C:/Users/fuqia/.ssh', '/root/.ssh'))
 lines = clean
 
+# 幂等标记：容器 restart 会重跑本脚本，必须先把上一轮追加的段落切掉，
+# 否则 NVIDIA Sync 别名块会一次 restart 追加一份、越积越多。
+MARKER = '# >>> dgx-monitor entrypoint: managed block'
+if MARKER in lines:
+    lines = lines[:lines.index(MARKER)]
+
+# Host * 兜底：宿主机 known_hosts 未必挂得进来（Windows 上 $HOME 常为空），
+# 没有 known_hosts 时 ssh 会以 "Host key verification failed" 直接失败。
+# accept-new = 首次自动记录、已记录的不匹配则拒绝（比 yes 安全，比默认可用）。
+# 与 paramiko 通道的 AutoAddPolicy 行为保持一致。
+managed = [MARKER, 'Host *', '    StrictHostKeyChecking accept-new',
+           '    UserKnownHostsFile /root/.ssh/known_hosts']
+
 nvsync = pathlib.Path('/nvsync/ssh_config')
 if nvsync.exists():
     extra = nvsync.read_text(encoding='utf-8')
@@ -47,8 +60,9 @@ if nvsync.exists():
                           '/root/.ssh/nvsync.key')
     extra_lines = [l for l in extra.splitlines() if l.strip()
                    and not l.strip().startswith('Include')]
-    lines += [''] + extra_lines
+    managed += [''] + extra_lines
 
+lines += [''] + managed
 cfg_p.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 os.chmod(cfg_p, 0o600)
 print('[entrypoint] ssh config 已就绪: /root/.ssh/config')

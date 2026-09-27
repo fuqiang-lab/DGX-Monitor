@@ -1,17 +1,23 @@
-"""vLLM 服务与可用模型自动发现（head 机 systemd + 启动链文本挖掘，只读）。
+"""推理服务与可用模型自动发现（head 机 systemd + 启动链文本挖掘，只读）。
+
+引擎无关：这里发现的 unit 可能是 vLLM 服务，也可能是 SGLang 服务
+（本项目 DSV4.1 跑的是 SGLang，unit 名 `dsv41.service`）。每个 unit 会记录
+它实际使用的引擎（见 dgx_monitor.engine），面板据此显示正确名称。
 
 为什么需要它
 ------------
 旧设计靠 config.json 手填 vllm.model / services 表来告诉面板“跑的是什么模型、
 有哪些服务可切换”。模型或服务一换，面板就失真。本模块改为：
 
-1. 候选服务集 = head 机 `systemctl list-unit-files '<pattern>'`（默认 dspark-*）。
-   锚定 systemd 而非枚举目录/文件，避免把未挂 systemd 的 launcher 脚本也当候选。
-2. 每个 unit 的展示元数据（label/模型 id/容器名/上下文长度）：
+1. 候选服务集 = head 机 `systemctl list-unit-files '<pattern>'`，pattern 支持
+   **逗号分隔的多个通配**（默认 `dspark-*,dsv41*`）。锚定 systemd 而非枚举
+   目录/文件，避免把未挂 systemd 的 launcher 脚本也当候选。
+2. 每个 unit 的展示元数据（label/模型 id/容器名/上下文长度/引擎）：
    - unit 片段（Description / WorkingDirectory / ExecStart / Documentation）；
    - 沿启动链读取脚本与环境文件文本，用正则挖掘标记
      （--served-model-name / SERVED_MODEL_NAME / NAME= / --max-model-len…），
-     尽力而为，挖不到留空（运行后由 /v1/models 实时补全）；
+     并从文本里嗅探引擎（镜像名含 sglang/vllm），尽力而为，挖不到留空
+     （运行后由 /v1/models 与 /metrics 实时补全）；
    - config 里可选的 vllm.services 表按 unit 名覆盖展示字段（label/description）。
 3. 运行中服务的“模型档案”以实时 /v1/models 为准（id/检查点路径/上下文长度），
    不再信任配置。
@@ -27,10 +33,12 @@ import time
 
 import requests
 
+from . import engine as engine_mod
 from . import ssh
 
-# systemd unit 名称过滤前缀（可配置：vllm.unit_pattern）
-DEFAULT_UNIT_PATTERN = "dspark-*"
+# systemd unit 名称过滤通配（可配置：vllm.unit_pattern），支持逗号分隔多个。
+# 必须覆盖 dsv41* —— 实际跑 DSV4.1 的 unit 叫 dsv41.service，不叫 dspark-*。
+DEFAULT_UNIT_PATTERN = "dspark-*,dsv41*"
 
 # ---- 启动链文本挖掘标记 ----
 # 模型 id：优先 --served-model-name（vllm serve 参数），其次 env 写法。
@@ -232,7 +240,14 @@ fetch_api_models_ssh = _fetch_api_models_ssh
 
 def _unit_catalog_one(head: dict, ssh_cfg: dict, unit: str,
                       override: dict | None) -> dict:
-    """挖掘单个 unit 的元数据（unit 片段 + 启动链脚本/env 文本）。"""
+    """挖掘单个 unit 的元数据（unit 片段 + 启动链脚本/env 文本）。
+
+    顺带产出三样给上层用的东西：
+      - `engine`：从启动链文本（含 .env 里的镜像名）嗅探出的实际引擎；
+      - `launch_text`：拼接后的启动链原文，供引擎判定与人工排查；
+      - `script_dir` / `script`：unit 自带的用户级控制脚本位置，供 systemd
+        未授权 sudo 免密时回退「脚本直控」（见 control.py）。
+    """
     cat = _ssh(head, ssh_cfg, f"systemctl cat {unit} --no-pager 2>&1", timeout=30)
     info = parse_unit_cat(cat.stdout or cat.output or "")
     meta: dict = {"model": "", "container": "", "max_model_len": ""}
@@ -250,15 +265,21 @@ def _unit_catalog_one(head: dict, ssh_cfg: dict, unit: str,
                 paths.append(arg)
             elif wd:
                 paths.append(f"{wd.rstrip('/')}/{arg}")
+    # 工作目录下的 .env 常常才是镜像名/引擎线索所在（如 BASE_IMAGE=lmsysorg/sglang:...）
+    if wd and f"{wd.rstrip('/')}/.env" not in paths:
+        paths.append(f"{wd.rstrip('/')}/.env")
     text = _cat_many(head, ssh_cfg, paths)
     meta.update(extract_launch_meta(text))
+    launch_text = text or ""
 
     # 若首轮未挖到模型/容器，沿引用脚本再跟读一层（有界）
     if not (meta["model"] or meta["container"]) and text.strip():
         extra = [p for p in resolve_referenced_sh(text)
                  if p not in paths and p.startswith("/")]
         if extra:
-            meta2 = extract_launch_meta(_cat_many(head, ssh_cfg, extra[:4]))
+            deeper = _cat_many(head, ssh_cfg, extra[:4])
+            launch_text += "\n" + (deeper or "")
+            meta2 = extract_launch_meta(deeper)
             if not meta["model"]:
                 meta["model"] = meta2["model"]
             if not meta["container"]:
@@ -273,6 +294,18 @@ def _unit_catalog_one(head: dict, ssh_cfg: dict, unit: str,
         meta["model"] = ov_model
     if ov_container:
         meta["container"] = ov_container
+
+    # 引擎嗅探：启动链原文（含镜像名）+ unit 描述文本
+    engine_id = engine_mod.normalized_engine_id(launch_text + " " + info["desc"] + " " + unit)
+    # 用户级控制脚本：ExecStart 同目录下的 svc.sh（存在则可脚本直控，免 sudo）
+    script_dir = ""
+    script_name = ""
+    if info["exec_script"].startswith("/"):
+        script_dir = info["exec_script"].rsplit("/", 1)[0]
+        probe = _ssh(head, ssh_cfg,
+                     f"ls {shlex.quote(script_dir)}/svc.sh 2>/dev/null", timeout=15)
+        if (probe.stdout or probe.output or "").strip().endswith("svc.sh"):
+            script_name = "svc.sh"
     return {
         "unit": unit,
         "label": (override or {}).get("label") or _compact_label(info["desc"]) or unit,
@@ -282,6 +315,9 @@ def _unit_catalog_one(head: dict, ssh_cfg: dict, unit: str,
         "max_model_len": meta["max_model_len"],
         "default": bool((override or {}).get("default")),
         "source": "discovered",
+        "engine": engine_id,
+        "script_dir": script_dir,
+        "script": script_name,
     }
 
 
@@ -306,13 +342,32 @@ def _config_overrides(cfg: dict) -> tuple[dict, dict]:
     return overrides, legacy
 
 
+def split_patterns(pattern: str) -> list[str]:
+    """把 unit_pattern 拆成多个通配（逗号分隔），空值回退默认。
+
+    实际环境里 unit 命名不统一（dspark-* 是老服务、dsv41* 是当前 DSV4.1 服务），
+    单一 pattern 会漏掉真正在跑的那个。
+    """
+    parts = [p.strip() for p in (pattern or "").split(",")]
+    parts = [p for p in parts if p]
+    return parts or [p.strip() for p in DEFAULT_UNIT_PATTERN.split(",")]
+
+
 def discover_units(head: dict, ssh_cfg: dict, pattern: str) -> list[str]:
-    """head 机 `systemctl list-unit-files '<pattern>'` → unit 名单（不带 enabled，见 discover_enabled）。"""
-    res = _ssh(head, ssh_cfg, f"systemctl list-unit-files '{pattern}' --no-pager 2>&1",
-               timeout=30)
-    if not res.ok and not res.stdout:
-        return []
-    return parse_unit_files(res.stdout or res.output or "")
+    """head 机 `systemctl list-unit-files '<pattern>'` → unit 名单（去重、保序）。
+
+    pattern 支持逗号分隔的多个通配，逐个查询后合并，避免漏掉命名不同的服务。
+    """
+    out: list[str] = []
+    for pat in split_patterns(pattern):
+        res = _ssh(head, ssh_cfg,
+                   f"systemctl list-unit-files '{pat}' --no-pager 2>&1", timeout=30)
+        if not res.ok and not res.stdout:
+            continue
+        for u in parse_unit_files(res.stdout or res.output or ""):
+            if u not in out:
+                out.append(u)
+    return out
 
 
 def discover_enabled(head: dict, ssh_cfg: dict, units: list[str]) -> dict:
@@ -375,6 +430,9 @@ def build_catalog(head: dict, ssh_cfg: dict, cfg: dict) -> dict:
     out: dict = {
         "detected": False, "error": "", "units": [], "models": [],
         "active_unit": "", "api_models": [], "api_model": "", "ts": time.time(),
+        # 目录级引擎：优先 active unit 的引擎，其次任意已识别 unit（见 _catalog_engine）
+        "engine": dict(engine_mod.engine_spec(engine_mod.DEFAULT_ENGINE_ID)),
+        "patterns": split_patterns(pattern),
     }
 
     try:
@@ -390,6 +448,7 @@ def build_catalog(head: dict, ssh_cfg: dict, cfg: dict) -> dict:
         out["models"] = _dedupe_models(table)
         out["active_unit"] = next((u["unit"] for u in table
                                    if u.get("active") == "active"), "")
+        out["engine"] = _catalog_engine(table, None, cfg)
         return out
 
     # 探测过程整体兜底：中途 SSH 抖动时不抛 500，转 config 回退并保留错误说明
@@ -433,6 +492,7 @@ def build_catalog(head: dict, ssh_cfg: dict, cfg: dict) -> dict:
         out["detected"] = True
         out["units"] = table
         out["models"] = _dedupe_models(table)
+        out["engine"] = _catalog_engine(table, active_unit, cfg)
         return out
     except Exception as exc:  # noqa: BLE001 - 探测中途失败：不抛错，回退配置表
         out["error"] = f"探测中断，显示配置记录: {exc}"
@@ -441,7 +501,22 @@ def build_catalog(head: dict, ssh_cfg: dict, cfg: dict) -> dict:
         out["models"] = _dedupe_models(table)
         out["active_unit"] = next((u["unit"] for u in table
                                    if u.get("active") == "active"), "")
+        out["engine"] = _catalog_engine(table, None, cfg)
         return out
+
+
+def _catalog_engine(table: list[dict], active_unit: dict | None, cfg: dict) -> dict:
+    """目录级引擎：active unit 优先，其次任一已识别 unit，最后落配置静态判定。"""
+    if active_unit and active_unit.get("engine") not in ("", engine_mod.DEFAULT_ENGINE_ID):
+        spec = dict(engine_mod.engine_spec(active_unit["engine"]))
+        spec["evidence"] = f"active unit {active_unit.get('unit', '')} 启动链"
+        return spec
+    for u in table or []:
+        if u.get("engine") not in ("", engine_mod.DEFAULT_ENGINE_ID):
+            spec = dict(engine_mod.engine_spec(u["engine"]))
+            spec["evidence"] = f"unit {u.get('unit', '')} 启动链"
+            return spec
+    return engine_mod.detect_engine("", cfg)
 
 
 def _config_fallback(cfg: dict) -> list[dict]:
@@ -465,6 +540,10 @@ def _config_fallback(cfg: dict) -> list[dict]:
                 "active": "unknown", "enabled": "unknown",
                 "default": bool(s.get("default")),
                 "source": "config",
+                "engine": engine_mod.normalized_engine_id(
+                    f"{svc} {s.get('container_name', '')} {s.get('model', '')}"),
+                "script_dir": s.get("script_dir", ""),
+                "script": s.get("script", ""),
             })
     else:
         svc = vllm.get("service") or "dspark-vllm.service"
@@ -479,6 +558,10 @@ def _config_fallback(cfg: dict) -> list[dict]:
             "active": "unknown", "enabled": "unknown",
             "default": True,
             "source": "config",
+            "engine": engine_mod.normalized_engine_id(
+                f"{svc} {vllm.get('container_name', '')} {vllm.get('model', '')}"),
+            "script_dir": vllm.get("script_dir", ""),
+            "script": vllm.get("script", ""),
         })
     return rows
 
@@ -509,6 +592,9 @@ def _dedupe_models(table: list[dict]) -> list[dict]:
             "default": bool(primary.get("default")),
             "carriers": len(group),
             "source": primary.get("source", ""),
+            "engine": primary.get("engine", ""),
+            "script_dir": primary.get("script_dir", ""),
+            "script": primary.get("script", ""),
         })
     return rows
 

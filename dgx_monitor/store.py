@@ -37,8 +37,28 @@ class MetricsStore:
 
 # 已知指标名（用于历史查询/导出页的白名单校验，避免任意 metric 注入查询）
 # 动态前缀指标由 app._is_known_metric 另行放行：net_*、disk_pct_*
+#
+# 命名口径跟随 sparkDash 采集域（见 collector.parse_probe 的返回结构）：
+#   cpu_*      ← cpu.{usage,temperature,draw}
+#   gpu_*      ← gpu.{usage,temperature,power,vram,throttle}
+#   mem_*      ← ram.{percentage,used,total}
+#   umem_*     ← unifiedMemory.*（GB10 共享 HBM 池）
+#   disk_*     ← storage[]（挂载点维度走动态 disk_pct_<挂载点>）
+#   net_rx/tx  ← network.interfaces[]（动态前缀 net_*）
 KNOWN_METRICS = {
-    "cpu_pct", "gpu_util", "gpu_temp", "gpu_power", "cpu_temp", "mem_pct",
+    # CPU
+    "cpu_pct", "cpu_temp", "cpu_power", "cpu_temp_acpitz",
+    # GPU
+    "gpu_util", "gpu_temp", "gpu_power", "gpu_power_limit", "gpu_power_system",
+    "gpu_vram_pct", "gpu_vram_used", "gpu_vram_total", "gpu_sm_clock_pct",
+    # 内存 / 统一内存
+    "mem_pct", "mem_used", "mem_total",
+    "umem_pct", "umem_gpu", "umem_cpu", "umem_used", "umem_available",
+    # 存储 / 网络（聚合值；分挂载点/分网卡为动态前缀）
+    "disk_read_bps", "disk_write_bps",
+    # 风扇 / 显存分配失败计数
+    "fan_rpm", "nv_err",
+    # vLLM
     "vllm_running", "vllm_waiting", "gen_rate", "prefill_rate",
     "vllm_kv_cache", "vllm_prefix_hit", "vllm_ttft",
 }

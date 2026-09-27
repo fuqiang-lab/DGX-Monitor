@@ -1,7 +1,12 @@
 /* 仪表盘图表清单（单一数据源）：
- *  - app.js    根据 dashboard.charts 配置控制各卡片显隐并渲染
+ *  - app.js      根据 dashboard.charts 配置决定「哪些面板绘制 sparkline」
  *  - settings.js 渲染「图表显示」勾选项
- * id 与 index.html 中 .chart-card 的 data-chart 属性、图表 DOM id (chart-<id>) 对应。
+ *
+ * sparkDash 化后首页不再使用 ECharts 图表卡片：id 改为语义开关，映射到
+ * 设备详情面板 / vLLM 卡片里的手写 SVG sparkline：
+ *   cpu→CPU 面板、gpu→GPU 面板、mem→RAM 与统一内存面板、disk→Storage 面板、
+ *   gpupower→GPU 功耗、net→Network 面板、temp→CPU 温度、req/tokrate→vLLM 卡片。
+ * 顺序即设置页勾选顺序；新增项需同时给 app.js 的 chartEnabled 调用点。
  */
 window.DASHBOARD_CHARTS = [
   { id: "cpu",      title: "CPU 使用率" },

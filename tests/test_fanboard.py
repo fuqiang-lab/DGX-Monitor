@@ -50,17 +50,23 @@ def flask_app(tmp_path):
 
 
 def _seed_state(rt):
-    """注入两台的采集数据与 vLLM 统计，模拟一轮采集结果。"""
+    """注入两台的采集数据与 vLLM 统计，模拟一轮采集结果。
+
+    ⚠️ 字段名必须是 collector.parse_probe 的 sparkDash 口径
+    （cpu.usage / gpu.usage / ram / gpu.power.draw / gpu.temperature）。
+    早期这里写的是已废弃的 cpu.pct / mem / gpu.util / gpu.power / gpu.temp，
+    恰好和 fanboard 里同样过期的读法「互相印证」，于是 bug 一直没被测试发现。
+    """
     rt.state["devices"]["spark01"]["data"] = {
-        "cpu": {"pct": 11.0},
-        "mem": {"total": 1000, "used": 500},
-        "gpu": {"util": 88.0, "temp": 62.0, "power": 45.5},
+        "cpu": {"usage": 11.0},
+        "ram": {"total": 1000, "used": 500},
+        "gpu": {"usage": 88.0, "temperature": 62.0, "power": {"draw": 45.5}},
         "online": True,
     }
     rt.state["devices"]["spark02"]["data"] = {
-        "cpu": {"pct": 7.0},
-        "mem": {"total": 1000, "used": 700},
-        "gpu": {"util": 30.0, "temp": 55.0, "power": 20.0},
+        "cpu": {"usage": 7.0},
+        "ram": {"total": 1000, "used": 700},
+        "gpu": {"usage": 30.0, "temperature": 55.0, "power": {"draw": 20.0}},
         "online": True,
     }
     rt.state["vllm"] = {
@@ -79,16 +85,19 @@ def test_device_ip_prefers_mgmt():
 
 
 def test_mem_pct():
-    assert mem_pct({"mem": {"total": 1000, "used": 250}}) == 25.0
-    assert mem_pct({"mem": {"total": 0, "used": 250}}) is None
+    # sparkDash 口径：内存域字段是 ram（不是已废弃的 mem）
+    assert mem_pct({"ram": {"total": 1000, "used": 250}}) == 25.0
+    assert mem_pct({"ram": {"total": 0, "used": 250}}) is None
     assert mem_pct({}) is None
+    # 旧字段名必须取不到（防止再退回废弃口径）
+    assert mem_pct({"mem": {"total": 1000, "used": 250}}) is None
 
 
 def test_device_status_maps_fields():
     entry = device_status("A", {"mgmt_ip": "10.0.0.1"}, {
-        "cpu": {"pct": 50.0},
-        "mem": {"total": 1000, "used": 500},
-        "gpu": {"util": 80.0, "temp": 60.0, "power": 30.0},
+        "cpu": {"usage": 50.0},
+        "ram": {"total": 1000, "used": 500},
+        "gpu": {"usage": 80.0, "temperature": 60.0, "power": {"draw": 30.0}},
     })
     assert entry["host"] == "A"
     assert entry["ip"] == "10.0.0.1"
@@ -99,11 +108,26 @@ def test_device_status_maps_fields():
     assert entry["power"] == 30.0
 
 
+def test_device_status_ignores_legacy_field_names():
+    """回归：旧口径字段（cpu.pct/mem/gpu.util/gpu.power/gpu.temp）不再被读取。
+
+    曾经 fanboard 读的就是这几个名字，导致上报给主板的 CPU/GPU/内存恒为空，
+    板子的温控曲线其实是瞎控。这里锁死新口径。
+    """
+    entry = device_status("A", {"mgmt_ip": "10.0.0.1"}, {
+        "cpu": {"pct": 50.0},
+        "mem": {"total": 1000, "used": 500},
+        "gpu": {"util": 80.0, "temp": 60.0, "power": 30.0},
+    })
+    assert "cpu" not in entry and "mem" not in entry
+    assert "gpu" not in entry and "gpu_temp" not in entry and "power" not in entry
+
+
 def test_device_status_with_vllm():
     entry = device_status("A", {"mgmt_ip": "10.0.0.1"}, {
-        "cpu": {"pct": 10.0},
-        "mem": {"total": 1000, "used": 100},
-        "gpu": {"util": 1.0, "temp": 40.0, "power": 10.0},
+        "cpu": {"usage": 10.0},
+        "ram": {"total": 1000, "used": 100},
+        "gpu": {"usage": 1.0, "temperature": 40.0, "power": {"draw": 10.0}},
     }, {"metrics": {"running": 3.0, "kv_cache_pct": 20.0},
         "gen_rate": 9.9, "prefill_rate": 4.4})
     assert entry["tok_in"] == 4.4
@@ -348,4 +372,29 @@ def test_fan_state_fallback_on_error(monkeypatch):
 def test_fan_state_commandable():
     assert _mk_reporter().fan_state()["commandable"] is True
     assert _mk_reporter({"enabled": False}).fan_state()["commandable"] is False
+
+
+def test_frontend_guidance_matches_http_scheme():
+    """前端「不可用」提示必须指向真实存在的配置项。
+
+    FanBoard 早已从「USB 写手代理」改为直连板子 HTTP API（见 fanboard.py），
+    但首页在 commandable=False 时仍提示去配 `fanboard.usb_host` 并部署代理——
+    该配置项与代理脚本都已不存在，照提示配只会白折腾。这里锁死文案口径。
+    """
+    from pathlib import Path
+    import re
+    src = (Path(__file__).resolve().parent.parent / "static" / "app.js") \
+        .read_text(encoding="utf-8")
+    # 只看 refreshFanState() 里真正会显示给用户的那两条文案，
+    # 不扫代码注释（注释里特意保留了这个反面例子）。
+    body = src[src.index("async function refreshFanState()"):]
+    body = body[:body.index("\n}")]
+    # 文案可能是多行拼接（`"a" + "b"`），先摘出每个 textContent 赋值的完整语句再拼
+    shown = " ".join(re.findall(r'textContent\s*=\s*((?:[^;](?!\n\s{0,6}[a-zA-Z$]))*);',
+                                body))
+    assert "usb_host" not in shown, f"提示仍在教用户配已废弃项: {shown}"
+    assert "USB 写手代理" not in shown, f"提示仍在教用户部署已移除的代理: {shown}"
+    # 提示里应给出真正要配的东西
+    assert "base_url" in shown, shown
+    assert "enabled" in shown, shown
 

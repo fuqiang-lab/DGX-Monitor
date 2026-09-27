@@ -70,7 +70,8 @@
     "api_base": "http://192.168.1.101:8888",
     "api_key": "YOUR_API_KEY",
     "head_device": "node01",
-    "unit_pattern": "dspark-*",
+    "unit_pattern": "dspark-*,dsv41*",
+    "engine": "auto",
     "services": [
       {
         "id": "0731-stage",

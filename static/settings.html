@@ -52,9 +52,9 @@ form .card { margin-bottom:14px; }
     <div class="actions"><button type="button" id="btn-add-device" class="btn ok">+ 添加主机</button></div>
   </div>
 
-  <!-- vLLM 服务（自动发现） -->
+  <!-- 推理服务（自动发现）：标题里的引擎名由 settings.js 按实际探测结果填入 -->
   <div class="card">
-    <div class="group-title">🧠 vLLM 服务</div>
+    <div class="group-title">🧠 <span class="svc-name">推理</span>服务 <span id="svc-engine-tag-st" class="chip"></span></div>
     <p class="hint" style="margin:0 0 10px;">服务清单与可用模型由 head 机 <b>自动探测</b>
       （systemd unit 启动链 + 运行中 /v1/models），无需手填模型名/服务名/容器名；
       同一 id 的模型若由多个服务承载，自动优先 active → default → enabled 者。
@@ -74,10 +74,10 @@ form .card { margin-bottom:14px; }
     <div id="chart-options" class="chart-options"></div>
   </div>
 
-  <!-- vLLM 参数显示 -->
+  <!-- 推理服务参数显示 -->
   <div class="card">
-    <div class="group-title">🧠 vLLM 参数显示</div>
-    <p class="hint" style="margin:0 0 10px;">勾选要在仪表盘 vLLM 服务卡片中显示的参数（模型与版本始终显示），保存后立即生效。</p>
+    <div class="group-title">🧠 <span class="svc-name">推理</span>服务参数显示</div>
+    <p class="hint" style="margin:0 0 10px;">勾选要在仪表盘<span class="svc-name">推理</span>服务卡片中显示的参数（模型与版本始终显示），保存后立即生效。</p>
     <div id="vllm-metric-options" class="chart-options"></div>
   </div>
 

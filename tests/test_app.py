@@ -69,7 +69,9 @@ def test_static_assets(flask_app):
     client = flask_app.test_client()
     assert client.get("/style.css").status_code == 200
     assert client.get("/app.js").status_code == 200
-    assert client.get("/vendor/echarts.min.js").status_code == 200
+    # ECharts 已在 sparkDash 化时移除（改为手写 SVG sparkline），
+    # 不要再断言它能被访问，否则等于给废弃依赖留一条复活路径。
+    assert client.get("/vendor/echarts.min.js").status_code == 404
 
 
 def test_api_processes_unknown_device(flask_app):
@@ -190,3 +192,64 @@ def test_config_save_vllm_metrics_empty_keeps_empty(flask_app):
     assert r.status_code == 200
     got = client.get("/api/config").get_json()
     assert got["dashboard"]["vllm_metrics"] == []
+
+
+# ---------- 设备控制：HTTP 200 但后台失败必须可见（回归：静默失败） ----------
+
+def _drain(tid, timeout=5.0):
+    """轮询等待指定任务结束，返回任务记录。"""
+    import time
+    rt = app_mod.get_runtime()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        t = next((x for x in rt.tasks.list() if x["id"] == tid), None)
+        if t and t["status"] != "running":
+            return t
+        time.sleep(0.01)
+    raise AssertionError("任务未在预期时间内结束")
+
+
+def test_device_reboot_failure_surfaces_as_failed_task(flask_app, monkeypatch):
+    """设备重启命令失败时：接口仍 200（异步语义），但任务必须 failed 且带原因。
+
+    修复前该场景被记成 done，前端弹「操作成功」，用户以为重启了其实没有。
+    """
+    import fake_remote
+    remote = fake_remote.FakeRemote()
+    remote.power_rc = 1
+    remote.power_stderr = "Failed to reboot system via logind: Access denied"
+    fake_remote.install(monkeypatch, remote)
+
+    client = flask_app.test_client()
+    r = client.post("/api/device/spark01/reboot", json={})
+    assert r.status_code == 200
+    tid = r.get_json()["task_id"]
+
+    t = _drain(tid)
+    assert t["status"] == "failed"
+    assert "Access denied" in t["message"]
+
+
+def test_device_reboot_success_is_done(flask_app, monkeypatch):
+    """正常路径：命令成功时任务是 done，消息含「已触发」。"""
+    import fake_remote
+    fake_remote.install(monkeypatch, fake_remote.FakeRemote())
+    client = flask_app.test_client()
+    r = client.post("/api/device/spark01/reboot", json={})
+    assert r.status_code == 200
+    t = _drain(r.get_json()["task_id"])
+    assert t["status"] == "done"
+    assert "已触发" in t["message"]
+
+
+def test_device_reboot_without_power_auth_returns_error(flask_app, monkeypatch):
+    """未配置电源免密：直接 409 + 明确文案，不产生后台任务。"""
+    import fake_remote
+    remote = fake_remote.FakeRemote()
+    remote.power_auth = False
+    fake_remote.install(monkeypatch, remote)
+
+    client = flask_app.test_client()
+    r = client.post("/api/device/spark01/reboot", json={})
+    assert r.status_code == 409
+    assert "免密" in r.get_json()["error"]

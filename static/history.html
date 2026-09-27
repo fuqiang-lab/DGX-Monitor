@@ -19,6 +19,9 @@ body { padding: 16px; max-width: 1100px; margin: 0 auto; }
   background:#0f1624; border:1px solid var(--card-border); color:var(--text);
   border-radius:6px; padding:7px 9px; font-size:13px; width:100%;
 }
+/* 设备/指标是多选框：给足高度，避免只露出 1~2 行看不出可多选 */
+.hs-form select[multiple] { padding:3px 6px; }
+.hs-form select[multiple] option { padding:2px 4px; border-radius:3px; }
 .hs-table-wrap { max-height: 520px; overflow:auto; }
 .hs-table { width:100%; border-collapse:collapse; font-size:12px; }
 .hs-table th { position:sticky; top:0; background:var(--card); color:var(--muted); font-weight:500; }
@@ -46,8 +49,8 @@ body { padding: 16px; max-width: 1100px; margin: 0 auto; }
 
 <div class="card" style="padding:14px;">
   <div class="hs-form">
-    <div class="fmt"><label>设备</label><select id="h-device"></select></div>
-    <div class="fmt"><label>指标</label><select id="h-metric"></select></div>
+    <div class="fmt"><label>设备（可多选，导出时生效）</label><select id="h-device" multiple size="4"></select></div>
+    <div class="fmt"><label>指标（可多选，导出时生效）</label><select id="h-metric" multiple size="4"></select></div>
     <div class="fmt"><label>开始时间（Unix 秒，可空）</label><input id="h-start" type="number" placeholder="留空=不限"></div>
     <div class="fmt"><label>结束时间（Unix 秒，可空）</label><input id="h-end" type="number" placeholder="留空=不限"></div>
     <button type="button" id="h-query" class="btn ok">查询</button>

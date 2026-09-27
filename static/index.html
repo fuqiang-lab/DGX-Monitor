@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark" data-density="comfortable">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10,6 +10,19 @@
 <header>
   <h1>⚡ DGX Spark 集群监控仪表盘</h1>
   <div class="header-right">
+    <!-- 主题 / 密度：sparkDash 设计系统的两套开关，写入 localStorage 持久生效 -->
+    <nav class="pill-nav" id="nav-theme">
+      <span class="nav-label">主题</span>
+      <button class="pill" data-theme="dark">深色</button>
+      <button class="pill" data-theme="light">浅色</button>
+      <button class="pill" data-theme="white">纯白</button>
+      <button class="pill" data-theme="oled">OLED</button>
+    </nav>
+    <nav class="pill-nav" id="nav-density">
+      <span class="nav-label">密度</span>
+      <button class="pill" data-density="comfortable">舒适</button>
+      <button class="pill" data-density="compact">紧凑</button>
+    </nav>
     <a class="btn" href="/history" style="font-size:13px;padding:4px 12px;">📀 历史</a>
     <a class="btn" href="/settings" style="font-size:13px;padding:4px 12px;">⚙ 设置</a>
     <span id="model-info" class="muted"></span>
@@ -17,74 +30,79 @@
   </div>
 </header>
 
-<!-- vLLM 状态卡片（data-vmetric 与 charts.js 的 VLLM_METRICS.id 对应，设置页可勾选显隐） -->
-<section id="vllm-card" class="card vllm">
-  <h2>🧠 vLLM 服务 <span id="vllm-badge" class="badge">检测中…</span></h2>
+<!-- 置顶：推理服务监控卡片（原在中下方，上移以便一进页即看到服务状态）
+     标题里的引擎名由 app.js 按实际探测结果填入 #svc-engine-title -->
+<!-- 状态卡片（data-vmetric 与 charts.js 的 VLLM_METRICS.id 对应，设置页可勾选显隐）
+     data-label-sglang / data-tip-sglang：SGLang 引擎下的指标名与口径说明，
+     引擎切换时由 app.js applyEngine() 替换，避免把 vLLM 的指标名显示给 SGLang。 -->
+<section id="vllm-card" class="panel vllm">
+  <div class="panel-head">
+    <div class="panel-title">🧠 <span id="svc-engine-title">推理服务</span>
+      <span id="vllm-badge" class="chip">检测中…</span>
+      <span id="svc-engine-tag" class="chip" title="实际探测到的推理引擎（vLLM / SGLang）">检测中</span>
+      <span id="vllm-metrics-note" class="chip hidden" title=""></span>
+    </div>
+    <div class="actions">
+      <button id="btn-reset-stats" class="btn" title="清空自重置以来的 token 统计，平均生成速率从 0 重新统计">🗑 重置统计数据</button>
+      <button id="btn-logs" class="btn">📜 日志</button>
+    </div>
+  </div>
   <div class="vllm-grid">
-    <div class="metric" data-vmetric="running"><label>运行请求</label><span id="vllm-running" data-tip="当前正在生成输出的请求数（gauge：vllm:num_requests_running）">-</span></div>
-    <div class="metric" data-vmetric="waiting"><label>等待请求</label><span id="vllm-waiting" data-tip="排队等待调度的请求数（gauge：vllm:num_requests_waiting）">-</span></div>
-    <div class="metric" data-vmetric="prompt"><label>输入 tokens</label><span id="vllm-prompt" data-tip="自 vLLM 启动以来的累计输入 token 数（counter：vllm:prompt_tokens_total）。仅在新请求 prefill 时增长，空闲或长生成阶段保持不变，vLLM 重启后清零">-</span></div>
-    <div class="metric" data-vmetric="gentotal"><label>生成 tokens</label><span id="vllm-gentotal" data-tip="自最近一次「重置统计数据」以来的累计生成 token 数（generation_tokens_total 相对重置基线的增量），跟随重置按钮从 0 重新统计，vLLM 重启后归零重建基线">-</span></div>
+    <div class="metric" data-vmetric="running" data-tip-sglang="当前正在生成输出的请求数（gauge：sglang:num_running_reqs）" data-label-sglang="运行中请求"><label>运行请求</label><span id="vllm-running" data-tip="当前正在生成输出的请求数（gauge：vllm:num_requests_running）">-</span></div>
+    <div class="metric" data-vmetric="waiting" data-tip-sglang="等待调度的请求数（gauge：sglang:num_queue_reqs / num_waiting_reqs）。持续非 0 说明调度压力大" data-label-sglang="排队请求"><label>等待请求</label><span id="vllm-waiting" data-tip="排队等待调度的请求数（gauge：vllm:num_requests_waiting）">-</span></div>
+    <div class="metric" data-vmetric="prompt" data-tip-sglang="自服务启动以来的累计输入 token 数（counter：sglang:num_prompt_tokens_total）。仅在新请求 prefill 时增长，服务重启后清零"><label>输入 tokens</label><span id="vllm-prompt" data-tip="自 vLLM 启动以来的累计输入 token 数（counter：vllm:prompt_tokens_total）。仅在新请求 prefill 时增长，空闲或长生成阶段保持不变，vLLM 重启后清零">-</span></div>
+    <div class="metric" data-vmetric="gentotal" data-tip-sglang="自最近一次「重置统计数据」以来的累计生成 token 数（generation_tokens_total 相对重置基线的增量），服务重启后归零重建基线"><label>生成 tokens</label><span id="vllm-gentotal" data-tip="自最近一次「重置统计数据」以来的累计生成 token 数（generation_tokens_total 相对重置基线的增量），跟随重置按钮从 0 重新统计，vLLM 重启后归零重建基线">-</span></div>
     <div class="metric" data-vmetric="genrate"><label>生成速率</label><span id="vllm-genrate" data-tip="瞬时生成速率（tok/s）＝相邻两次采样 generation_tokens_total 增量 ÷ 时间差">-</span></div>
     <div class="metric" data-vmetric="genavg"><label>平均生成速率</label><span id="vllm-genavg" data-tip="自最近一次「重置统计数据」以来的平均生成速率（tok/s）＝累计生成量 ÷ 耗时，跟随重置按钮从 0 重新统计">-</span></div>
     <div class="metric" data-vmetric="prefill"><label>输入(prefill)速率</label><span id="vllm-prefill" data-tip="瞬时 prefill 输入速率（tok/s）＝相邻两次采样 prompt_tokens_total 增量 ÷ 时间差。注意含前缀缓存命中的 token；要排除缓存看真正 GPU prefill 需 local_compute 口径">-</span></div>
-    <div class="metric" data-vmetric="kvcache"><label>KV 占用</label><span id="vllm-kvcache" data-tip="KV 缓存占用百分比（gauge：vllm:kv_cache_usage_perc）。持续逼近 ~90% 会开始排队/抢占，需扩容或降并发">-</span></div>
-    <div class="metric" data-vmetric="gpucache"><label>GPU 缓存</label><span id="vllm-gpucache" data-tip="GPU KV 缓存占用百分比（gauge：vllm:gpu_cache_usage_perc）。较新版本 vLLM 用它替代 kv_cache_usage_perc，两者语义相同，显示哪个取决于版本">-</span></div>
-    <div class="metric" data-vmetric="prefixh"><label>Prefix 命中</label><span id="vllm-prefixh" data-tip="前缀缓存命中率（%）＝prefix_cache_hits_total ÷ prefix_cache_queries_total。命中率高说明重复共享前缀被复用，prefill 更省算力">-</span></div>
-    <div class="metric" data-vmetric="ttft"><label>TTFT 均值</label><span id="vllm-ttft" data-tip="首 token 延迟平均值（秒）＝time_to_first_token_seconds_sum ÷ count">-</span></div>
-    <div class="metric" data-vmetric="tpot"><label>TPOT 均值</label><span id="vllm-tpot" data-tip="每输出 token 平均耗时（秒）＝time_per_output_token_seconds_sum ÷ count，反映解码阶段吞吐，越小越好；与生成速率互为印证">-</span></div>
+    <div class="metric" data-vmetric="kvcache" data-tip-sglang="KV 缓存占用百分比（SGLang 由 gauge sglang:token_usage（0~1）换算而来）。逼近满值会开始排队/抢占，需扩容或降并发" data-label-sglang="KV/token 占用"><label>KV 占用</label><span id="vllm-kvcache" data-tip="KV 缓存占用百分比（gauge：vllm:kv_cache_usage_perc）。持续逼近 ~90% 会开始排队/抢占，需扩容或降并发">-</span></div>
+    <div class="metric" data-vmetric="gpucache" data-tip-sglang="GPU 缓存占用：SGLang 不单独暴露该指标，通常由 sglang:token_usage 一并表达，此处为空属正常"><label>GPU 缓存</label><span id="vllm-gpucache" data-tip="GPU KV 缓存占用百分比（gauge：vllm:gpu_cache_usage_perc）。较新版本 vLLM 用它替代 kv_cache_usage_perc，两者语义相同，显示哪个取决于版本">-</span></div>
+    <div class="metric" data-vmetric="prefixh" data-tip-sglang="前缀缓存命中率（%）＝SGLang gauge sglang:cache_hit_rate（0~1）换算。命中率高说明重复共享前缀被复用，prefill 更省算力" data-label-sglang="缓存命中率"><label>Prefix 命中</label><span id="vllm-prefixh" data-tip="前缀缓存命中率（%）＝prefix_cache_hits_total ÷ prefix_cache_queries_total。命中率高说明重复共享前缀被复用，prefill 更省算力">-</span></div>
+    <div class="metric" data-vmetric="ttft" data-tip-sglang="首 token 延迟平均值（秒）＝sglang:time_to_first_latency_seconds_sum ÷ count"><label>TTFT 均值</label><span id="vllm-ttft" data-tip="首 token 延迟平均值（秒）＝time_to_first_token_seconds_sum ÷ count">-</span></div>
+    <div class="metric" data-vmetric="tpot" data-tip-sglang="每输出 token 平均耗时（秒）＝sglang:time_per_output_token_seconds_secs_sum ÷ count，反映解码阶段吞吐，越小越好"><label>TPOT 均值</label><span id="vllm-tpot" data-tip="每输出 token 平均耗时（秒）＝time_per_output_token_seconds_sum ÷ count，反映解码阶段吞吐，越小越好；与生成速率互为印证">-</span></div>
     <div class="metric" data-vmetric="e2e"><label>E2E 均值</label><span id="vllm-e2e" data-tip="端到端请求延迟平均值（秒）＝e2e_request_latency_seconds_sum ÷ count">-</span></div>
     <div class="metric" data-vmetric="queue"><label>排队均值</label><span id="vllm-queue" data-tip="请求排队等待平均耗时（秒）＝request_queue_time_seconds_sum ÷ count。持续偏高说明调度压力大或并发过高">-</span></div>
     <div class="metric" data-vmetric="infer"><label>推理均值</label><span id="vllm-infer" data-tip="请求推理阶段平均耗时（秒）＝request_inference_time_seconds_sum ÷ count，不含排队等待时间">-</span></div>
     <div class="metric" data-vmetric="avgprompt"><label>平均输入长度</label><span id="vllm-avgprompt" data-tip="平均每请求输入 token 数＝request_prompt_tokens_sum ÷ count，用于估算上下文负载与成本">-</span></div>
     <div class="metric" data-vmetric="avggen"><label>平均生成长度</label><span id="vllm-avggen" data-tip="平均每请求生成 token 数＝request_generation_tokens_sum ÷ count，过长会拉高 E2E 与 KV 占用">-</span></div>
-    <div class="metric" data-vmetric="swapped"><label>交换请求</label><span id="vllm-swapped" data-tip="被换出到 CPU 内存的请求数（gauge：vllm:num_requests_swapped）。非 0 说明显存吃紧，已在发生抢占换出">-</span></div>
-    <div class="metric" data-vmetric="preempt"><label>抢占次数</label><span id="vllm-preempt" data-tip="累计抢占次数（counter：vllm:num_preemptions_total）。vLLM 显存不足时会回收进行中的序列重算，持续增长需扩容或降并发">-</span></div>
-    <div class="metric" data-vmetric="success"><label>完成请求</label><span id="vllm-success" data-tip="完成请求总数（counter：vllm:request_success_total，含正常结束与中途取消），vLLM 重启后清零">-</span></div>
-  </div>
-  <div class="vllm-toprow">
-    <div class="actions">
-      <button id="btn-reset-stats" class="btn" title="清空自重置以来的 token 统计，平均生成速率从 0 重新统计">🗑 重置统计数据</button>
-      <button id="btn-logs" class="btn">📜 日志</button>
-    </div>
-    <div class="vllm-info">
-      <div class="metric wide vllm-model-box">
-        <label>模型（运行中）</label>
-        <span id="vllm-model" data-tip="当前正在运行的模型档案（/v1/models 实时探测，自动识别，无需手填）">-</span>
-        <span id="vllm-model-meta" class="vllm-model-meta muted"></span>
-      </div>
-      <div class="metric wide"><label>版本</label><span id="vllm-version" data-tip="vLLM 服务版本（/version 接口）">-</span></div>
-    </div>
+    <div class="metric" data-vmetric="swapped" data-tip-sglang="被换出到 CPU 内存的请求数（gauge：sglang:num_swapped_reqs）。非 0 说明显存吃紧"><label>交换请求</label><span id="vllm-swapped" data-tip="被换出到 CPU 内存的请求数（gauge：vllm:num_requests_swapped）。非 0 说明显存吃紧，已在发生抢占换出">-</span></div>
+    <div class="metric" data-vmetric="preempt" data-tip-sglang="累计抢占次数（counter：sglang:num_preemptions）。显存不足时会回收进行中的序列重算，持续增长需扩容或降并发"><label>抢占次数</label><span id="vllm-preempt" data-tip="累计抢占次数（counter：vllm:num_preemptions_total）。vLLM 显存不足时会回收进行中的序列重算，持续增长需扩容或降并发">-</span></div>
+    <div class="metric" data-vmetric="success" data-tip-sglang="完成请求总数（counter：sglang:num_requests_total），服务重启后清零"><label>完成请求</label><span id="vllm-success" data-tip="完成请求总数（counter：vllm:request_success_total，含正常结束与中途取消），vLLM 重启后清零">-</span></div>
   </div>
 </section>
 
-<!-- 设备卡片（JS 渲染） -->
-<section id="devices"></section>
+<!-- 集群概览：每台设备一张 overview-card，点击进入详情 -->
+<section class="panel" id="overview-panel">
+  <div class="panel-head">
+    <div class="panel-title">🖥 集群概览
+      <span id="overview-summary" class="panel-sub"></span>
+    </div>
+    <nav class="pill-nav" id="nav-device"></nav>
+  </div>
+  <div class="overview-grid" id="overview-grid"></div>
+</section>
 
-<!-- 图表区（data-chart 与 DASHBOARD_CHARTS.id 对应，设置页可勾选显隐） -->
-<section class="charts">
-  <div class="chart-card" data-chart="cpu"><h3>CPU 使用率</h3><div id="chart-cpu" class="chart"></div></div>
-  <div class="chart-card" data-chart="gpu"><h3>GPU 利用率</h3><div id="chart-gpu" class="chart"></div></div>
-  <div class="chart-card" data-chart="mem"><h3>内存使用率</h3><div id="chart-mem" class="chart"></div></div>
-  <div class="chart-card" data-chart="disk"><h3>硬盘使用率</h3><div id="chart-disk" class="chart"></div></div>
-  <div class="chart-card" data-chart="gpupower"><h3>GPU 功耗</h3><div id="chart-gpupower" class="chart"></div></div>
-  <div class="chart-card" data-chart="net"><h3>fabric 网络吞吐（合计）</h3><div id="chart-net" class="chart"></div></div>
-  <div class="chart-card" data-chart="netall"><h3>有线 &amp; WiFi 网络流量</h3><div id="chart-netall" class="chart"></div></div>
-  <div class="chart-card" data-chart="req"><h3>vLLM 请求数</h3><div id="chart-req" class="chart"></div></div>
-  <div class="chart-card" data-chart="tokrate"><h3>Token 生成速率</h3><div id="chart-tokrate" class="chart"></div></div>
-  <div class="chart-card" data-chart="temp"><h3>设备温度（CPU / GPU）</h3><div id="chart-temp" class="chart"></div></div>
+<!-- 设备详情：两栏面板（GPU / CPU / RAM / 统一内存 / Storage / Network） -->
+<section class="panel" id="detail-panel">
+  <div class="panel-head">
+    <div class="panel-title">📊 设备详情
+      <span id="detail-title" class="panel-sub">选择设备后显示</span>
+    </div>
+    <div id="detail-chips" class="panel-sub"></div>
+  </div>
+  <div class="detail-grid" id="detail-grid"></div>
 </section>
 
 <!-- 任务列表 -->
-<section id="tasks" class="card">
-  <h2>🔄 最近任务</h2>
+<section id="tasks" class="panel">
+  <div class="panel-head"><div class="panel-title">🔄 最近任务</div></div>
   <ul id="task-list"><li class="muted">暂无任务</li></ul>
 </section>
 
-<footer class="muted">仅显示面板 · 数据每 5 秒刷新 · 控制操作需二次确认</footer>
+<footer class="muted">sparkDash 采集口径 · 数据每 5 秒刷新 · 控制操作需二次确认</footer>
 
 <!-- 设备控制卡（页面最下方，默认折叠，点击展开） -->
-<section id="power-control" class="card pc-collapsible">
+<section id="power-control" class="panel pc-collapsible">
   <details>
     <summary>🎛 设备控制 <span class="badge off">展开</span></summary>
     <div class="pc-body">
@@ -92,20 +110,31 @@
         <button id="btn-shutdown-all" class="btn danger">⏻ 一键关机</button>
         <button id="btn-reboot-all" class="btn warn">🔄 一键重启</button>
       </div>
-      <div class="pc-note muted">一键操作顺序：先停止 vLLM → 再按 worker → head 顺序依次执行各设备。关机后需人工开机恢复。</div>
+      <div class="pc-note muted">一键操作顺序：先停止<span class="svc-name">推理服务</span> → 再按 worker → head 顺序依次执行各设备。关机后需人工开机恢复。</div>
 
-      <div class="pc-group">
-        <div class="pc-group-title">🧠 vLLM 模型切换 <span class="muted">（自动探测服务与模型 · 共用 GPU 与 8888 端口，同一时刻仅运行一个 · 切换冷启动约 6-13 分钟）</span></div>
+      <!-- 控制面板 1：推理服务控制（停留在页面最底部，默认折叠）
+           标题与按钮文案由 app.js applyEngine() 按实际引擎（vLLM / SGLang）填入 -->
+      <div class="pc-group" style="border-top:none;padding-top:0;">
+        <div class="pc-group-title">🧠 <span id="svc-control-title">推理服务控制</span> <span class="muted">（自动探测服务与模型 · 共用 GPU 与 8888 端口，同一时刻仅运行一个 · 切换冷启动约 6-13 分钟）</span></div>
         <div class="pc-actions">
-          <button class="btn ok" data-vllm="start" title="启动当前/默认 vLLM 模型服务（冷启动约 6-13 分钟）">▶ 启动</button>
-          <button class="btn warn" data-vllm="restart" title="重启当前 vLLM 模型服务">↻ 重启</button>
-          <button class="btn danger" data-vllm="stop" title="停止当前运行的 vLLM 模型服务">⏹ 停止</button>
+          <button class="btn ok" data-vllm="start" title="启动当前/默认服务（冷启动约 6-13 分钟）">▶ 启动</button>
+          <button class="btn warn" data-vllm="restart" title="重启当前服务">↻ 重启</button>
+          <button class="btn danger" data-vllm="stop" title="停止当前运行的服务">⏹ 停止</button>
         </div>
+        <!-- 控制方式与授权状态：unit 未获 sudo 免密时提示改用服务自带脚本 -->
+        <div class="pc-note muted" id="svc-control-mode">正在探测服务控制方式…</div>
 
-        <div class="pc-note" id="vllm-switch-status" style="margin-top:8px;">正在探测 vLLM 服务与可用模型…</div>
+        <div class="pc-note" id="vllm-switch-status" style="margin-top:8px;">正在探测服务与可用模型…</div>
         <div class="pc-svc-switch" id="vllm-svc-switch"></div>
       </div>
 
+      <!-- 控制面板 2：设备开关机 -->
+      <div class="pc-group">
+        <div class="pc-group-title">⏻ 设备开关机 <span class="muted">（需先在设备上执行 scripts/setup-dgx-power.sh 授权免密 sudo）</span></div>
+        <div id="pc-devices" class="pc-devices"></div>
+      </div>
+
+      <!-- 控制面板 3：FanBoard 风扇控制 -->
       <div class="pc-group">
         <div class="pc-group-title">🌬 FanBoard 风扇控制
           <span id="fanboard-state" class="muted"></span>
@@ -123,8 +152,6 @@
         </div>
         <div class="pc-note muted" id="fanboard-note"></div>
       </div>
-
-      <div id="pc-devices" class="pc-devices"></div>
     </div>
   </details>
 </section>
@@ -150,7 +177,6 @@
 </div>
 
 <script src="/auth.js"></script>
-<script src="/vendor/echarts.min.js"></script>
 <script src="/charts.js"></script>
 <script src="/app.js"></script>
 </body>

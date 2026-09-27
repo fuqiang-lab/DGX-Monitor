@@ -160,6 +160,27 @@
     });
   }
 
+  /* 按实际探测到的引擎（vLLM / SGLang）刷新设置页里的服务称谓 */
+  function applyEngineLabel(spec) {
+    if (!spec || !spec.label) return;
+    document.querySelectorAll(".svc-name").forEach((n) => { n.textContent = spec.label; });
+    const tag = document.getElementById("svc-engine-tag-st");
+    if (tag) {
+      tag.textContent = spec.label;
+      tag.title = "实际探测到的推理引擎"
+        + (spec.evidence ? "（依据：" + spec.evidence + "）" : "");
+    }
+  }
+
+  async function loadEngineLabel() {
+    try {
+      const r = await apiFetch("/api/vllm/services");
+      if (!r.ok) return;
+      const d = await r.json();
+      applyEngineLabel(d && d.engine);
+    } catch (e) { /* 探测失败保持中性称谓 */ }
+  }
+
   async function load() {
     try {
       const r = await apiFetch("/api/config");
@@ -175,6 +196,10 @@
         v._has_api_key ? "已设置，留空保持不变" : "";
       document.getElementById("vllm_head").value = v.head_device || "";
       document.getElementById("vllm_unit_pattern").value = v.unit_pattern || "dspark-*";
+      // 引擎可手工指定时回显提示（实际探测结果优先，见 applyEngineLabel）
+      if (v.engine && v.engine !== "auto") {
+        applyEngineLabel({ id: v.engine, label: v.engine === "sglang" ? "SGLang" : v.engine });
+      }
 
       document.getElementById("collect_interval").value = cfg.collect_interval || 5;
       document.getElementById("history_points").value = cfg.history_points || 600;
@@ -194,4 +219,5 @@
   }
 
   load();
+  loadEngineLabel();
 })();
