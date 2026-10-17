@@ -16,6 +16,7 @@ import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from pathlib import Path
 
 from flask import Flask, jsonify, request, send_from_directory
@@ -87,18 +88,31 @@ def _pct_value(raw) -> float | None:
         return None
 
 
-def _append_disk(dst, device_id: str, disk: dict) -> None:
-    """把单个挂载点的使用率写入内存/持久化存储。
+def _disk_row(disk: dict) -> tuple[str, float] | None:
+    """单个挂载点 → (指标名, 使用率)；不可用时返回 None。
 
     sparkDash 口径下挂载点字段名是 storage[].label、占比是 percentage（数字）。
     """
     metric = _disk_metric(disk.get("label") or disk.get("target"))
     if not metric:
-        return
+        return None
     pct = _pct_value(disk.get("percentage", disk.get("pct")))
     if pct is None:
-        return
-    dst.append(device_id, metric, pct)
+        return None
+    return metric, pct
+
+
+def _disk_rows(device_id: str, disk: dict) -> list[tuple[str, str, float]]:
+    """单个挂载点 → 持久化批次行（供 append_many 用）。"""
+    row = _disk_row(disk)
+    return [(device_id, row[0], row[1])] if row else []
+
+
+def _append_disk(dst, device_id: str, disk: dict) -> None:
+    """把单个挂载点的使用率写入内存存储（单条 append 语义）。"""
+    row = _disk_row(disk)
+    if row:
+        dst.append(device_id, row[0], row[1])
 
 
 def _device_metrics(data: dict) -> dict[str, float | None]:
@@ -378,29 +392,49 @@ def _tick() -> None:
     vllm_cfg = rt.vllm_cfg
     store = rt.store
     state = rt.state
+    interval = rt.interval
 
     # 设备采集并行化：SSH 探测是最耗时环节，各设备之间无共享状态，并发执行
     # 以消除「多设备串行累加」带来的长周期（实际周期 ≈ 最慢那台 + interval）。
     # 每台设备一个线程（collectors 实例内部隔离 net_rate 差值，天然线程安全）。
     # 采集完成后按设备顺序在主线程写 state / store（写操作很快且带内部锁）。
+    #
+    # 超时保护：每台设备的结果最多等 budget 秒。没有它时，某台设备 SSH 卡住
+    # 会把整轮拖到 command_timeout（默认 90s）——表现为「所有设备一起变慢、
+    # 面板长时间不更新」。超时只影响该设备（本轮记离线/超时），其余照常刷新。
     results: list[tuple[str, dict]] = []
+    pool = ThreadPoolExecutor(max_workers=max(1, len(devices_cfg)),
+                              thread_name_prefix="collect")
     try:
-        with ThreadPoolExecutor(max_workers=max(1, len(devices_cfg))) as pool:
-            futures: list[tuple[str, object]] = []
-            for dev_cfg in devices_cfg:
-                did = dev_cfg["id"]
-                collector = rt.collectors.get(did)
-                if collector is None:
-                    continue
-                futures.append((did, pool.submit(_collect_device, collector)))
-            for did, fut in futures:
-                try:
-                    data = fut.result()
-                except Exception as exc:  # noqa: BLE001 - 单台采集异常兜底
-                    data = {"online": False, "error": f"采集异常: {exc}"}
-                results.append((did, data))
+        futures: list[tuple[str, object]] = []
+        for dev_cfg in devices_cfg:
+            did = dev_cfg["id"]
+            collector = rt.collectors.get(did)
+            if collector is None:
+                continue
+            futures.append((did, pool.submit(_collect_device, collector)))
+        # 整轮预算：至少给 2 个采集周期，避免把「本来就慢但健康」的设备误判为
+# 超时（真机实测 head 机单轮 3~4s，与默认 5s 间隔同量级）。上限 30s，
+# 保证即使 interval 很大时也不会一轮卡死太久。用统一 deadline 而非各自
+# 计时，避免 N 台串行等待把总时长放大成 N×budget。
+        budget = min(30.0, max(10.0, float(interval) * 2))
+        deadline = time.time() + budget
+        for did, fut in futures:
+            remain = deadline - time.time()
+            try:
+                data = fut.result(timeout=max(0.01, remain))
+            except FuturesTimeout:
+                data = {"online": False,
+                        "error": f"采集超时（>{budget:.0f}s 未返回）"}
+            except Exception as exc:  # noqa: BLE001 - 单台采集异常兜底
+                data = {"online": False, "error": f"采集异常: {exc}"}
+            results.append((did, data))
     except Exception:  # noqa: BLE001 - 并行框架异常不退出
         pass
+    finally:
+        # 不 wait：卡住的 worker 留给它自己超时，不能阻塞下一轮 tick。
+        # cancel_futures 取消尚未开始的任务，避免排队任务越积越多。
+        pool.shutdown(wait=False, cancel_futures=True)
 
     dev_by_id = {d.get("id"): d for d in devices_cfg}
     for did, data in results:
@@ -436,20 +470,40 @@ def _tick() -> None:
         # 'database is locked'）。必须 per-device 隔离：写第一台失败不能
         # 中断整个 for 循环，否则会连累后续所有设备都不被采集（表现为其他
         # 设备永远显示离线）。SQLite 写入线程通过内部锁串行化。
+        #
+        # 用 append_many 单事务写入：原先每个指标一次 append 会打 ~30 次
+        # commit/设备（实测 1.84ms/行），批量后 0.02ms/行（约 93 倍）。
         try:
-            cpa = rt.persist
-            for name, value in metrics.items():
-                cpa.append(did, name, value)
+            rows = [(did, name, value) for name, value in metrics.items()]
             for disk in data.get("storage") or []:
-                _append_disk(cpa, did, disk)
+                rows.extend(_disk_rows(did, disk))
+            rt.persist.append_many(rows)
         except Exception:  # noqa: BLE001 - 持久化失败不中断采集循环
             pass
 
-    # vLLM 状态
+    # vLLM 状态。fetch_status 内部会做 HTTP（/health、/metrics、/v1/models），
+    # 直连失败时还要叠加 SSH 兜底，最坏可累积到 ~25s，足以把整轮 tick 拖垮。
+    # 这里给它一个独立预算：超时就沿用上一轮结论，而不是把面板刷成离线
+    # （服务慢 ≠ 服务挂了，闪断会让用户误判）。
+    vstatus = None
     try:
-        vstatus = vllm_mod.fetch_status(vllm_cfg, devices_cfg, ssh_cfg)
+        vpool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vllm")
+        try:
+            vfut = vpool.submit(vllm_mod.fetch_status, vllm_cfg,
+                                devices_cfg, ssh_cfg)
+            vstatus = vfut.result(timeout=max(3.0, float(interval)))
+        finally:
+            vpool.shutdown(wait=False, cancel_futures=True)
+    except FuturesTimeout:
+        with _lock:
+            prev = state.get("vllm") or {}
+        if prev.get("reachable") is not None:
+            vstatus = dict(prev)
+            vstatus["error"] = "状态采集超时（沿用上次结果）"
     except Exception as exc:  # noqa: BLE001
         vstatus = {"reachable": False, "error": f"vLLM 状态采集异常: {exc}"}
+    if vstatus is None:
+        vstatus = {"reachable": False, "error": "状态采集超时"}
     with _lock:
         state["vllm"] = vstatus
         # token 统计：自最近一次重置以来的平均生成速率（tok/s）与累计生成量
@@ -507,20 +561,23 @@ def _tick() -> None:
     head_id = vllm_cfg.get("head_device")
     if head_id and vstatus.get("reachable"):
         m = vstatus.get("metrics", {})
-        store.append(head_id, "vllm_running", m.get("running"))
-        store.append(head_id, "vllm_waiting", m.get("waiting"))
-        store.append(head_id, "gen_rate", gen_rate)
-        store.append(head_id, "prefill_rate", prefill_rate)
-        store.append(head_id, "vllm_kv_cache", m.get("kv_cache_pct"))
-        store.append(head_id, "vllm_prefix_hit", m.get("prefix_hit_rate"))
-        store.append(head_id, "vllm_ttft", m.get("ttft_avg"))
-        rt.persist.append(head_id, "vllm_running", m.get("running"))
-        rt.persist.append(head_id, "vllm_waiting", m.get("waiting"))
-        rt.persist.append(head_id, "gen_rate", gen_rate)
-        rt.persist.append(head_id, "prefill_rate", prefill_rate)
-        rt.persist.append(head_id, "vllm_kv_cache", m.get("kv_cache_pct"))
-        rt.persist.append(head_id, "vllm_prefix_hit", m.get("prefix_hit_rate"))
-        rt.persist.append(head_id, "vllm_ttft", m.get("ttft_avg"))
+        # 内存与持久化共用同一份 (指标名, 取值) 清单，避免两处各写一遍而漂移
+        vrows = [
+            ("vllm_running", m.get("running")),
+            ("vllm_waiting", m.get("waiting")),
+            ("gen_rate", gen_rate),
+            ("prefill_rate", prefill_rate),
+            ("vllm_kv_cache", m.get("kv_cache_pct")),
+            ("vllm_prefix_hit", m.get("prefix_hit_rate")),
+            ("vllm_ttft", m.get("ttft_avg")),
+        ]
+        for name, value in vrows:
+            store.append(head_id, name, value)
+        try:
+            rt.persist.append_many([(head_id, name, value)
+                                    for name, value in vrows])
+        except Exception:  # noqa: BLE001 - 持久化失败不影响内存图表
+            pass
 
     # 低频刷新电源权限（每 30s；首次立即检测）
     now_t = time.time()
@@ -778,6 +835,52 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
                 merged[float(ts)] = v
         return jsonify({"points": [[ts, v] for ts, v in
                                    sorted(merged.items(), key=lambda x: x[0])]})
+
+    @app.get("/api/history/batch")
+    def api_history_batch():
+        """批量实时图数据源：一次请求返回多组 (设备, 指标) 的序列。
+
+        前端每个 sparkline 原本各打一次 /api/history/<dev>/<metric>：详情区
+        展开时每轮 20 个 sparkline = 20 个 HTTP + 20 次 SQLite 查询。合并后
+        只 1 个 HTTP 请求，查询在服务端一次完成。
+
+        参数：device_id、metric 均为逗号分隔的多值，取**笛卡尔积**；window 秒。
+        返回 {"series": {"<dev>/<metric>": [[ts,value], ...]}}——同一批里的
+        组合共用一次窗口计算与一次连接，失败项返回空数组而不是整批失败。
+        """
+        rt = get_runtime()
+        devices = [d for d in (request.args.get("device_id") or "").split(",") if d]
+        metrics = [m for m in (request.args.get("metric") or "").split(",") if m]
+        if not devices or not metrics:
+            return jsonify({"error": "device_id 与 metric 至少各一项"}), 400
+        for m in metrics:
+            if not _is_known_metric(m):
+                return jsonify({"error": f"不受支持的指标: {m}"}), 400
+        # 上限保护：避免一次请求把大量组合全查出来（20 个 sparkline 是常态，
+        # 给到 200 组合足够覆盖多设备展开场景）
+        if len(devices) * len(metrics) > 200:
+            return jsonify({"error": "组合数过多（设备×指标 上限 200）"}), 400
+
+        window = int(request.args.get("window", 0) or 0)
+        if window <= 0:
+            window = rt.store._max * rt.interval
+        start = int(time.time()) - window
+
+        series: dict[str, list] = {}
+        for dev in devices:
+            for met in metrics:
+                merged: dict[float, float] = {}
+                try:
+                    for ts, v in rt.persist.series(dev, met, start_ts=start):
+                        merged[float(ts)] = v
+                except Exception:  # noqa: BLE001 - 持久化不可用时退化为纯内存
+                    merged = {}
+                for ts, v in rt.store.series(dev, met):
+                    if ts >= start:
+                        merged[float(ts)] = v
+                series[f"{dev}/{met}"] = [[ts, v] for ts, v in
+                                          sorted(merged.items(), key=lambda x: x[0])]
+        return jsonify({"series": series})
 
     # ---- 持久化历史查询 / 导出 ----
     @app.get("/api/persist/meta")

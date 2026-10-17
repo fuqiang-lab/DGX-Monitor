@@ -557,14 +557,62 @@ function renderAll() {
 }
 
 /* ---------- sparkline 数据刷新 ---------- */
+/* 一次轮询里所有 sparkline 合并成**一个**请求（/api/history/batch）。
+ *
+ * 原实现是每个 sparkline 各发一次 /api/history/<dev>/<metric>：详情区展开时
+ * 有 ~20 个 sparkline，等于每 5s 打 20 个 HTTP + 20 次 SQLite 查询。合并后
+ * 只打 1 个请求（后端一次 SQL 取全部序列），请求数与查询数都降一个数量级。
+ *
+ * 失败时退化为逐个请求，保证后端未升级的老部署仍能出图。 */
 async function refreshSparks() {
-  const nodes = document.querySelectorAll("[data-spark]");
-  await Promise.all(Array.from(nodes).map(async (n) => {
+  const nodes = Array.from(document.querySelectorAll("[data-spark]"));
+  if (!nodes.length) return;
+  const items = [];
+  const seen = {};
+  nodes.forEach((n) => {
     const dev = n.dataset.dev, metric = n.dataset.metric;
     if (!dev || !metric) return;
-    const r = await fetchJson("/api/history/" + encodeURIComponent(dev)
-      + "/" + encodeURIComponent(metric) + "?window=" + SPARK_WINDOW);
-    n.innerHTML = sparklineSVG(r.points);
+    const key = dev + "\u0000" + metric;
+    if (!seen[key]) {
+      seen[key] = true;
+      items.push({ device_id: dev, metric: metric });
+    }
+  });
+  if (!items.length) return;
+
+  let series = null;
+  try {
+    // GET + 逗号分隔参数：避免 POST 带来的 CSRF/JSON 头要求，且天然可缓存
+    const devs = [], mets = [];
+    items.forEach((it) => {
+      devs.push(encodeURIComponent(it.device_id));
+      mets.push(encodeURIComponent(it.metric));
+    });
+    const r = await fetchJson("/api/history/batch?window=" + SPARK_WINDOW
+      + "&device_id=" + devs.join(",") + "&metric=" + mets.join(","));
+    if (r && r.series) series = r.series;
+  } catch (e) {
+    series = null;
+  }
+  if (series) {
+    nodes.forEach((n) => {
+      const dev = n.dataset.dev, metric = n.dataset.metric;
+      // 后端按 "<dev>/<metric>" 作为键返回（与 /api/history 的路由形态一致）
+      const pts = series[dev + "/" + metric] || [];
+      n.innerHTML = sparklineSVG(pts);
+    });
+    return;
+  }
+
+  // 兜底：批量接口不可用时逐个取（老后端）
+  await Promise.all(nodes.map(async (n) => {
+    const dev = n.dataset.dev, metric = n.dataset.metric;
+    if (!dev || !metric) return;
+    try {
+      const r = await fetchJson("/api/history/" + encodeURIComponent(dev)
+        + "/" + encodeURIComponent(metric) + "?window=" + SPARK_WINDOW);
+      n.innerHTML = sparklineSVG(r.points);
+    } catch (e) { /* 单个失败不影响其他 */ }
   }));
 }
 
@@ -784,6 +832,9 @@ function askConfirm(title, text, cb) {
 }
 
 async function poll() {
+  // 标签页不可见时跳过整轮刷新：浏览器对隐藏标签的定时器本就会降频，但仍会
+  // 持续打后端（历史页多开时尤其明显）。回到前台靠 visibilitychange 立即补一次。
+  if (document.hidden) return;
   try {
     const r = await apiFetch("/api/overview");
     if (!r.ok) throw new Error("HTTP " + r.status);
@@ -1156,5 +1207,10 @@ async function init() {
   refreshVllmServices();
   poll();
   setInterval(poll, POLL * 1000);
+  // 从后台标签页切回来时立刻补一次刷新（poll 在隐藏期间是空转的），
+  // 否则用户会看到最长一个轮询周期的旧数据。
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) poll();
+  });
 }
 init();

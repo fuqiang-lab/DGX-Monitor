@@ -122,18 +122,30 @@
     }
   }
 
+  /* 查询按钮在途守卫。大范围查询（limit 默认 20000，见 app.py 的 /api/persist/query）
+   * 要等几秒，期间用户会以为「没反应」而反复点击，每次点击都并发打一次查询。
+   * 这里在请求期间置灰按钮并改文案，既挡住重复提交，也让用户知道在跑。 */
+  let querying = false;
+
   async function doQuery() {
+    if (querying) return;               // 双保险：disabled 之外再挡一次（如回车触发）
     // 查询接口一次只接受单个 device_id/metric：取第一个勾选项（多选是给导出用的）
     const device = selectedValues("h-device")[0] || "";
     const metric = selectedValues("h-metric")[0] || "";
+    // 参数不合法时直接返回，**不能**在这里置灰——否则早退分支会让按钮永远锁死
     if (!device || !metric) { msg("请选择设备与指标", false); return; }
     const params = {
       device_id: device, metric: metric,
       start: $("h-start").value || undefined, end: $("h-end").value || undefined,
     };
+    const btn = $("h-query");
+    querying = true;
+    btn.disabled = true;
+    btn.textContent = "查询中…";
+    msg("正在查询，请稍候…", true);
     try {
       const r = await apiFetch("/api/persist/query" + qs(params));
-      const data = await r.json();
+      const data = await r.json().catch(() => ({}));
       if (!r.ok) { msg(data.error || "HTTP " + r.status, false); return; }
       const tbody = $("h-table").querySelector("tbody");
       const pts = data.points || [];
@@ -147,6 +159,11 @@
       msg(`查询到 ${pts.length} 条数据`, true);
     } catch (e) {
       msg("查询失败: " + e.message, false);
+    } finally {
+      // 无论成功、失败还是中途 return，都必须恢复按钮，否则一次异常就再也查不了
+      querying = false;
+      btn.disabled = false;
+      btn.textContent = "查询";
     }
   }
 

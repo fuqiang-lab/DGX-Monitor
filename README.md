@@ -23,22 +23,53 @@
 pip install -r requirements.txt
 # 从脱敏模板生成本地配置（config.json 含 SSH 密码/IP/API key，已被 .gitignore 排除不入库）
 cp config.example.json config.json    # 然后编辑填写你的设备/SSH/vLLM
-
-# 方式一：一键启动脚本（Windows .cmd 可直接双击 / cmd；.sh 在 Git Bash 用）
-./dgx-monitor.cmd        # Windows cmd/双击（带 pause，出错不闪退）
-./dgx-monitor.sh         # Git Bash（交互菜单）
-./dgx-monitor.sh start-bg     # 后台启动
-./dgx-monitor.sh start-fg     # 前台启动（Ctrl+C 停止）
-./dgx-monitor.sh restart      # 重启（后台）
-./dgx-monitor.sh stop         # 停止
-./dgx-monitor.sh status       # 状态
-
-# 方式二：直接运行
-python app.py                  # 默认仅本机 http://127.0.0.1:5000
-python app.py --host 0.0.0.0   # 允许局域网访问（可选）
 ```
 
-打开 `http://127.0.0.1:5000` 即可看到仪表盘。数据每 5 秒自动刷新。
+**启动器**（三个入口功能等价，任选其一；不带参数时进交互菜单，会先检测服务是否在运行）：
+
+| 入口 | 环境要求 | 用法 |
+|---|---|---|
+| `start.ps1` | Windows 自带 PowerShell + Python | `.\start.ps1`（**推荐**，不依赖 Git Bash） |
+| `dgx-monitor.cmd` | Git for Windows | 双击即可 |
+| `dgx-monitor.sh` | Git Bash / Linux | `./dgx-monitor.sh` |
+
+菜单会按当前状态给出**不同**选项：
+
+- **已在运行** → `1) 重启（后台）`　`2) 停止`　`3) 查看状态`
+- **未运行** → `1) 前台启动（占用终端）`　`2) 后台启动（可关闭窗口）`
+
+```powershell
+# 也可以直接指定动作，不进菜单
+.\start.ps1 status          # 查看状态（0=在运行，3=未运行）
+.\start.ps1 start-bg        # 后台启动：进程脱离窗口，关掉终端也继续跑
+.\start.ps1 start-fg        # 前台启动（Ctrl+C 停止）
+.\start.ps1 restart         # 重启
+.\start.ps1 stop            # 停止
+```
+
+```bash
+# dgx-monitor.sh 用法完全一致
+./dgx-monitor.sh status
+./dgx-monitor.sh start-bg
+./dgx-monitor.sh stop
+```
+
+日志写在 `.dgx-monitor.log`（每次启动会清空，便于定位本次失败原因），
+PID 记录在 `.dgx-monitor.pid`。两个文件都已被 `.gitignore` 排除。
+
+> **端口被占用怎么办**：启动器启动前会检查 `listen.port` 是否已被占用。
+> 若被占用，会直接拒绝启动并列出占用进程的 PID 与名字，同时打印失败原因，
+> **不会**假装启动成功。释放端口后重试即可。
+>
+> **「PID 文件丢了但服务还在跑」**（手动 kill、异常退出后残留）：启动器的
+> `status` 会识别出游离进程并给出 PID，菜单也会给「停止/重启」而不是「启动」，
+> 避免又启一个撞端口。
+
+打开 `http://127.0.0.1:5000` 即可看到仪表盘。数据每 5 秒自动刷新（间隔由 `collect_interval` 决定）。
+
+> **采集性能**：一轮采集的耗时决定了面板的「新鲜度」。本项目做过针对性优化
+> （SSH 连接复用、SQLite 批量写入、前端请求合并），详见[性能与容量](#性能与容量)。
+> 若把 `collect_interval` 调得比单轮采集耗时还短，会持续丢轮次、面板反而更迟钝。
 
 ## Docker 部署
 
@@ -101,7 +132,13 @@ docker compose ps               # 状态（含 HEALTHCHECK）
 | `listen.host/port` | 监听地址与端口（`127.0.0.1` 仅本机；`0.0.0.0` 局域网访问） |
 | `auth.token` | **API 认证令牌（可选但强烈建议）**。配置后所有 `/api/*` 需携带 `Authorization: Bearer <token>`；不配置则保持开放（仅建议本机/可信网络使用） |
 | `ssh` | SSH 连接超时、批量模式、命令超时 |
-| `collect_interval` / `history_points` | 采集间隔（秒）/ 历史点数 |
+| `collect_interval` / `history_points` | 采集间隔（秒）/ 历史点数。**间隔不要小于单轮采集耗时**（3 台设备实测一轮约 3~5s，Windows 本机无 SSH 复用时更接近 5s） |
+| `storage.db_path` | SQLite 持久化文件路径（默认 `data/metrics.db`） |
+| `storage.retention_days` | 历史保留天数：`0` = **永久保存（默认，会无限增长）**；建议改成 `30` 之类。按天清理过期行（分块提交，中断只回滚一小块）。**实测 3 台设备 / 5s 间隔约 71 万行/天（峰值 97 万）**，即约 0.7GB/月、8.4GB/年 |
+
+> ⚠️ `retention_days` 默认是 `0`（永久保存），长期运行会把磁盘吃满——
+> 曾经因此积到 **2.5GB / 3258 万行**。生产部署请显式设一个天数，
+> 或用 `python scripts/clean-metrics-db.py` 定期清理（含 `VACUUM` 回收空间）。
 | `dashboard.charts` | 仪表盘显示的图表 id 列表（缺省全部）。在设置页「📊 图表显示」勾选，保存后立即生效 |
 | `devices[i]` | 每台设备（**可配置任意数量**）：`id`/`name`/`role`(head/worker)/`host`(IP)/`port`/`user`/`password`（留空=密钥免密）/`alias`(免密回退别名) |
 | `fanboard` | FanBoard 上报与控制（可选）：`enabled`/`base_url`(板子 HTTP 地址，默认 `http://fanboard-cdb4.local`)/`fan_id`(实际风扇，默认 fan1)/`timeout`/`poll_interval_s`/`device_map`(A/B 映射)/`thermal_defaults`(调速默认载荷) |
@@ -260,11 +297,70 @@ FanBoard 板子已连入局域网，自带 **HTTP API**（无鉴权），基础�
 > 若 dgx-monitor 与板子不同网段/无法解析，可用 `base_url` 配成板子实际 IP
 > （如 `http://192.168.0.101`）；本项目按需求默认用域名 `http://fanboard-cdb4.local`。
 
+## 性能与容量
+
+面板的「数据更新慢 / 数值不准」几乎都出在**一轮采集没跑完下一轮就开始了**。
+下面是真机实测的耗时构成与已做的优化，**改动采集/存储/图表相关代码前请先看这一节**。
+
+### 一轮采集的耗时构成（3 台设备实测）
+
+| 环节 | 耗时 | 说明 |
+|---|---|---|
+| SSH **握手** | **~1.1s / 次** | 最主要的固定成本：`echo ok` 1.13s、`nvidia-smi` 1.18s、`df` 1.21s——**命令本身几乎不耗时** |
+| 远端脚本**执行** | ~0.87s | 整条探测脚本在设备上真正跑的时间 |
+| SQLite 写入 | 167ms → **1.9ms** | 优化前逐条 commit，优化后单事务批量 |
+
+> 注：横跨三台设备的单轮总耗时 ≈ 各设备并行，取最慢的那台（实测 head 机较重）。
+
+### 已做的四项优化
+
+| # | 优化 | 位置 | 实测效果 |
+|---|---|---|---|
+| 1 | **SSH 连接复用**（paramiko 常驻连接池 + 系统 ssh 的 `ControlMaster`） | `dgx_monitor/ssh.py` | 机制验证 **9.1×**：5 次独立调用 11.40s → 合并等效 1.26s |
+| 2 | **SQLite 批量写入**（`append_many`，单事务单 commit） | `dgx_monitor/store.py`、`app.py` | **90×**：1.84ms/行 → 0.02ms/行；每轮节省 ~164ms |
+| 3 | **采集超时预算**（每台设备独立超时，不再无限等） | `app.py` `_tick()` | 一台卡死时 **35.5s → 受控在预算内**，其余设备照常刷新 |
+| 4 | **图表请求合并**（`/api/history/batch` 一次取回全部序列） | `app.py`、`static/app.js` | 每轮 **20 个 HTTP → 1 个** |
+
+另外：`poll()` 在标签页不可见时空转，切回前台（`visibilitychange`）立即补刷一次。
+
+### ⚠️ Windows 上的重要限制
+
+**第 1 项优化在 Windows 本机拿不到收益。** Windows OpenSSH 不支持 `ControlPath`
+（实测报 `getsockname failed: Not a socket`），代码里已按平台自动关闭。
+本机因此每轮仍要重新握手，单轮约 3~5s。
+
+- **生产（Linux 容器）**：`ControlMaster` 生效，握手只做一次，收益最大。
+- **Windows 本机**：只剩第 2、4 项的收益（这两项与平台无关）。
+- 若你的设备在 `config.json` 里配了 `password` 或 `key_file`，则走 paramiko 连接池，
+  **Windows 上同样能复用**（不受上述限制）。
+
+### 数据库维护
+
+```bash
+# 一次性清理：删除已下线设备的孤儿行 + 保留期外的过期行，然后 VACUUM 回收磁盘
+python scripts/clean-metrics-db.py
+```
+
+清库前建议先确认服务已停（否则会争锁），并检查库是否完好：
+
+```bash
+python -c "import sqlite3;print(sqlite3.connect('data/metrics.db').execute('PRAGMA quick_check').fetchall())"
+```
+
+> **排障提示**：若清理脚本长时间无进展、或查询结果与记录数对不上，先跑上面这条
+> `quick_check`。索引损坏（报 `wrong # of entries in index`）会让「按条件查」和
+> 「按主键扫」得到不同结果，表现为数据莫名消失或删除空转。索引损坏但表完好时可
+> `REINDEX` 修复；确认数据可丢时直接删库重建（启动时自动重建表结构）。
+
 ## 测试
 
 ```bash
-python -m pytest tests/    # 解析逻辑 + API 路由 + 配置校验 单测（190 项，全部离线）
+python -m pytest tests/    # 解析逻辑 + API 路由 + 配置校验 单测（229 项，全部离线）
 ```
+
+性能相关的回归护栏（改动上述四处前请确认它们仍绿）：
+`tests/test_ssh_pool.py`、`tests/test_collect_loop.py`、
+`tests/test_history_batch.py`、`tests/test_persist.py`。
 
 ## 项目结构
 
@@ -280,14 +376,14 @@ dgx-monitor/
 ├── docker-entrypoint.sh      # 容器入口（SSH 权限修正 + NVIDIA Sync 别名合并）
 ├── dgx_monitor/
 │   ├── runtime.py            # 可热重载的运行容器（配置热应用）
-│   ├── ssh.py                # SSH 执行（paramiko 密码/密钥 + 系统 ssh 回退）
+│   ├── ssh.py                # SSH 执行（paramiko 常驻连接池 + 系统 ssh/ControlMaster 复用与回退）
 │   ├── collector.py          # 设备指标采集与解析（含硬件温度）
 │   ├── vllm.py               # vLLM /health /v1/models /metrics 监控（局域网直连 + SSH 兜底）
 │   ├── discover.py           # vLLM 服务/模型自动发现（systemd unit + 启动链挖掘 + 按模型去重）
 │   ├── control.py            # 电源/vLLM 控制（后台任务；切换目标由 discover 目录解析）
 │   ├── engine.py             # 推理引擎判定（vLLM / SGLang，唯一判定入口）
 │   ├── fanboard.py           # FanBoard 聚合上报 + 风扇调速（直连板子 HTTP API）
-│   └── store.py              # 历史指标环形缓冲 + SQLite 持久化
+│   └── store.py              # 历史指标环形缓冲 + SQLite 持久化（批量写、分块清理）
 ├── static/                   # 前端（原生 JS + 手写 SVG sparkline，无图表库/无构建）
 │   ├── index.html            # 仪表盘主页
 │   ├── charts.js             # 图表清单（仪表盘显隐 & 设置页勾选共用）
@@ -295,8 +391,9 @@ dgx-monitor/
 │   ├── history.html/.js      # 历史数据查询与 CSV 导出（支持多设备/多指标）
 │   └── processes.html/.js    # 全量进程并排页（可排序）
 ├── scripts/setup-dgx-power.sh
+├── scripts/clean-metrics-db.py         # 存量库清理（孤儿设备行 + 过期行 + VACUUM）
 ├── scripts/fanboard-serial-capture.py  # FanBoard 串口离线抓帧探测（选装，root）
 ├── scripts/fanboard-web-sniffer.js     # 配网页 XHR/fetch/WS 嗅探（选装，DevTools 粘贴）
 ├── scripts/fanboard-protocol-probe-checklist.md # 探测协议的操作清单
-└── tests/                    # pytest 单测
+└── tests/                    # pytest 单测（229 项，全部离线）
 ```

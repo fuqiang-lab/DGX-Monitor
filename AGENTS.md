@@ -7,6 +7,22 @@ Flask dashboard that monitors a DGX Spark cluster over SSH (paramiko) plus a Dee
 - `pip install -r requirements.txt` (flask, requests, paramiko)
 - `config.json` is **gitignored and holds secrets** (SSH passwords, vLLM API key). It does not exist fresh-checkout; copy from `config.example.json`. Never commit `config.json`, `data/`, or `.dgx-monitor.*`.
 - Run: `python app.py [--host 0.0.0.0] [--port N] [--config PATH]`. Config path also overridable via `DGX_MONITOR_CONFIG` env var.
+- **启动器有三个等价入口**，改动任一个时注意保持行为一致（`tests/test_launcher.py` 会卡住常见退化）：
+  `start.ps1`（纯 PowerShell，Windows 推荐）、`dgx-monitor.cmd`（双击，转调 .sh）、`dgx-monitor.sh`（Git Bash / Linux）。
+  交互菜单按「当前是否在运行」给**不同**选项：运行中 → 重启/停止；未运行 → 前台/后台。
+  非交互动作 `start-bg|start-fg|restart|stop|status` 两套都支持，失败必须返回非 0（status：0=在运行，3=未运行）。
+  几个踩过的坑（别再犯）：
+  - **「监听地址」≠「访问地址」**：`listen.host` 的 `0.0.0.0` 只能用于绑定，
+    拿它拼 URL 探活会永远失败。探活一律用回环地址（脚本里是 `PROBE_HOST` / `$probeHost`）。
+  - **只看 PID 文件会漏掉游离进程**：手动 kill 或异常退出后 PID 文件可能丢失而服务还在跑。
+    此时若判成「未运行」就会给「启动」选项，一点就撞端口。必须同时看端口占用。
+  - **启动后要验证真的能访问**，不能只看进程还在——端口没监听也算失败，
+    否则会误报「已启动」而用户打开页面是空的。端口被占时要**拒绝启动**并列出占用进程。
+  - **stop 要等端口真正释放**再去 restart，固定 sleep 在慢机器上不够。
+  - 兜底清理端口时**绝不杀自己**（`$PID` / `os.getpid()`、`os.getppid()`）。
+  - 中文 Windows 控制台是 GBK：脚本里的 **Python 片段**若 `print` 非 GBK 字符
+    （如 `⚠`）会抛 `UnicodeEncodeError` 让整段诊断输出消失。走 `sys.stdout.buffer`
+    写 UTF-8 字节，或加 `errors="replace"`。注意 bash 自己的 `echo` 没这个问题。
 - Docker: `docker compose up -d --build`. `config.json` and `data/` (SQLite) are mounted volumes, never baked into the image; `docker-entrypoint.sh` fixes SSH file perms (Windows mounts default to 777, which OpenSSH rejects) and rewrites NVIDIA Sync SSH aliases into the container.
 - **Docker gotcha (cost me an hour once)**: compose must use `${USERPROFILE}/.ssh`, **not** `${HOME}/.ssh`. Docker Desktop on Windows does not set `HOME`, so `${HOME}/.ssh` resolves to a nonexistent `/.ssh` and mounts as an **empty dir** → no `known_hosts` in the container → every device fails with `Host key verification failed`. Symptom looks like an SSH/alias problem, but the real cause is the empty mount. The entrypoint also injects `Host *` + `StrictHostKeyChecking accept-new` as a fallback (mirrors paramiko's `AutoAddPolicy`), and its appended managed block is idempotent (`MARKER`) so restarts don't duplicate NVIDIA Sync aliases.
 - Device `alias` in `config.json` **must match the `Host` entry in the SSH config exactly** — NVIDIA Sync generates `fq-dgx-01.local`, so `alias: "fq-dgx-01"` (no `.local`) fails. Verify with `ssh -o BatchMode=yes <alias> hostname`.
@@ -15,16 +31,60 @@ Flask dashboard that monitors a DGX Spark cluster over SSH (paramiko) plus a Dee
 ## Tests
 
 ```powershell
-python -m pytest tests/          # 190 tests, all offline — no SSH/network needed
+python -m pytest tests/          # 253 tests, all offline — no SSH/network needed
 ```
 
 - Every fixture builds a temp `config.json` and calls `app_mod.create_app(path, start_loop=False)` so the background collect thread never starts; teardown resets the process-global runtime with `app_mod.set_runtime(None)`.
 - New tests should follow the existing mock pattern: monkeypatch `app_mod.time.time` for a fake clock and `dgx_monitor.collector.ssh.run` to fake SSH results.
 - `tests/test_smoke.py` covers the `collector.parse_*` parsers; `tests/test_stats.py` covers what `_tick()` writes into both stores; `tests/test_status.py` covers the `/api/overview` status summary; `tests/test_engine.py` covers vLLM/SGLang engine detection, Prometheus mapping and service-control fallbacks; `tests/test_history_export.py` covers the CSV export contract and the history-page metric labels.
+- 性能相关用例（改这几处前先看）：`tests/test_ssh_pool.py`（连接复用/ControlMaster 开关/失效重建）、`tests/test_collect_loop.py`（单台卡住不拖垮整轮、vLLM 超时沿用上次结论）、`tests/test_history_batch.py`（批量历史接口契约 + 前端确实调了它）、`tests/test_persist.py` 里的 `append_many` 与分块清理用例。
+- `tests/test_launcher.py`：启动器的契约（按键分支、游离进程识别、监听≠访问地址、失败返回非 0、语法），
+  只做静态检查。**真实启停行为**另用 `.workbuddy/acceptance.py` 验收（会真的起停服务，
+  不适合放进常规单测）。
 - `tests/fake_remote.py` 的 `FakeRemote` 也响应 `sudo -n -l`（返回 `SUDOERS_TEXT`，
   可用 `sudo_authorized=False` 模拟未授权）与 `ls <dir>/svc.sh`（`svc_scripts`）。
 - 跑测试前先 `docker compose down`：容器与测试会争同一个 `data/metrics.db`（sqlite locked）。
 - No lint/typecheck config exists; pytest is the only verification.
+
+## 性能：为什么这样写（改动前务必对照）
+
+实测基线（真机，2026-10）：单轮采集 4.19 / 1.06 / 3.79 秒，而 `collect_interval`
+默认 5 秒 —— 占空比 84%，一抖动就掉 tick，面板表现为「更新慢」。四道防线：
+
+- **SSH 连接必须复用**（`dgx_monitor/ssh.py`）。实测每条命令的**固定开销 ~1.1s**
+  就是握手：`echo ok` 1.13s、`nvidia-smi` 1.18s、`df` 1.21s——命令本身几乎不耗时
+  （远端实测整条探测脚本的**执行**只要 0.87s）。两条路径都要保持复用：
+  - paramiko 路径走 `_pool` 常驻连接（`_get_conn`），失效才重建 + 重试一次。
+  - 系统 ssh 路径走 `ControlMaster=auto` + `ControlPath`（`_control_path`）。
+    **Windows 必须关闭**（`_is_windows()`）——Windows OpenSSH 不支持
+    ControlPath，传了会直接报 `getsockname failed: Not a socket`（已实测）。
+    生产跑在 Linux 容器里，该分支生效。
+  别改成「一次调用一次连接」：那会退回 4 秒级周期。
+- **SQLite 必须批量写**（`SQLiteStore.append_many`）。逐条 `append()` 每次一个
+  commit，实测 **1.84ms/行**；合并成单事务 **0.02ms/行（约 90 倍）**。
+  一轮 3 台 × ~30 指标 ≈ 90 行，逐条写要 167ms，批量只要 1.9ms。
+  **新增指标时不要再写回逐条 append 的循环**。注意 `append()` 仍是「立即落盘」
+  语义（历史页查询依赖它），批量路径同样立即提交，不要攒批。
+- **采集必须有超时预算**（`app._tick`）。每台设备 `fut.result(timeout=...)` 共用一个
+  deadline（`budget = min(30, max(10, interval*2))`，**至少 2 个采集周期**——
+  head 机单轮实测 3~4s，与默认 5s 间隔同量级，预算给太紧会把「慢但健康」的设备
+  误判成超时）；vLLM 状态采集单独一个预算（`max(3, interval)`）。没有它时，一台设备
+  SSH 挂起会把整轮拖到 `command_timeout`（默认 90s）——实测**35.5 秒**才返回，
+  就是「所有设备一起变慢、面板长时间不更新」的成因。
+  另外 `ThreadPoolExecutor` 不能写成 `with` 语句：`__exit__` 会 `shutdown(wait=True)`，
+  等于白等卡住的 worker。
+- **保留期清理必须分块**（`SQLiteStore._maybe_cleanup`）。删过期行要用**完整主键**
+  `(ts, device_id, metric)`，**不能只按 `ts`** —— ts 是毫秒时间戳且不唯一（同一轮
+  采集的所有指标共用同一 ts），只按 ts 删会误删其他设备同刻的数据，并因 rowcount
+  偏小而提前退出留下残留（两个坑都实测复现过）。循环终止条件看「是否还有候选行」，
+  别看 `rowcount < LIMIT`。单轮有 `_CLEANUP_MAX_ROWS` 上限，因为清理跑在采集写入
+  路径上。历史教训：一条 `DELETE` 删 2900 万行在 5 天保留期下堆积了 29 天（库涨到
+  2.5GB）——单事务太大，中断即全回滚，永远清不完。存量清理脚本：
+  `python scripts/clean-metrics-db.py`（含 VACUUM）。
+- **前端 sparkline 走批量接口**：`/api/history/batch` 一次取回所有序列。原来每个
+  sparkline 各打一次 `/api/history/<dev>/<metric>`，详情区展开时每轮 20 个 HTTP；
+  批量后 1 个。`refreshSparks()` 保留逐个请求的兜底路径（老后端）。
+  `poll()` 在 `document.hidden` 时空转，`visibilitychange` 回前台立即补刷。
 
 ## Architecture (the parts that are easy to get wrong)
 
@@ -81,7 +141,20 @@ python -m pytest tests/          # 190 tests, all offline — no SSH/network nee
 旧字段 `cpu.pct / mem.total / mem.used / disk[].pct / net_rate{} / gpu.temp / gpu.util / gpu.power` **已全部废弃**，新代码不要再引用。
 
 - `app._device_metrics(data)` 把一次采集摊平成 `{指标名: 数值}`，内存环缓冲与 SQLite **共用这一个函数**（新增指标只改这里，不要两处各写一遍）。
-- `app._device_status(dev_cfg, data)` 生成 `/api/overview` 里每台的 `status` 摘要，并在**服务端**算好 `health`（`ok` / `warn` / `critical` / `offline`），前端只做展示不再判定。档位顺序：降频或 `oomRisk=high` 或磁盘 ≥95% → critical；温度/内存/统一内存/磁盘 ≥90% 或 `nvErrNoMemory>0` → warn。
+- `app._device_status(dev_cfg, data)` 生成 `/api/overview` 里每台的 `status` 摘要，并在**服务端**算好 `health`（`ok` / `warn` / `critical` / `offline`），前端只做展示不再判定。
+
+  **阈值必须贴合 DGX Spark 的真实运行形态**（见 `app.py` 该函数内的长注释）：
+  统一内存 = host RAM 就是显存，权重常驻后 `ram`/`umem` 稳定在 95~96% 是
+  **设计常态**（`MEM_FRACTION_STATIC ≥ 0.944`），不是异常。按通用 Linux 的
+  「内存 ≥90% 告警」来判会让三台在服务正常时也全红，彻底失去告警意义。
+
+  实际档位：
+  - **critical**：`throttle.active`，或磁盘 ≥95%，或 `ram`/`umem` ≥99%
+  - **warn**：CPU 或 GPU 温度 ≥85，或 `ram`/`umem` ≥97%，或磁盘 ≥90%，或 `nvErrNoMemory > 0`
+  - 其余 `ok`
+
+  注意：`oomRisk` **不参与**档位判定（只在 `status.unifiedMemory.oomRisk` 里透出给前端展示）。
+  这是刻意的——`test_status.py` 有用例锁死「96% + oomRisk=high 仍判 ok」。
 
 ## Conventions / gotchas
 

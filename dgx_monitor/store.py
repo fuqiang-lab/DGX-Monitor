@@ -8,6 +8,11 @@ from collections import deque
 from pathlib import Path
 
 
+_CLEANUP_CHUNK = 50_000
+#: 单轮清理最多删除的行数（分块提交，中断只回滚一块）
+_CLEANUP_MAX_ROWS = 500_000
+
+
 class MetricsStore:
     def __init__(self, max_points: int = 600):
         self._max = max_points
@@ -120,15 +125,76 @@ class SQLiteStore:
             self._conn.commit()
             self._maybe_cleanup(int(time.time()))
 
+    def append_many(self, rows) -> int:
+        """批量写入一批指标值（单事务、单次 commit）。
+
+        rows 为可迭代的 (device_id, metric, value) 三元组，value 为 None 的
+        项被跳过。返回实际写入的行数。
+
+        **为什么需要它**：采集每轮要写「设备数 × 指标数」个值（3 台 × ~30
+        指标 ≈ 90 个）。逐个调 append() 会执行 90 次 commit，实测 1.84ms/行；
+        合并成单事务后 0.02ms/行，**快约 93 倍**。在 Docker 绑定挂载（NTFS）
+        上单次 commit 还要同步文件系统元数据，差距会更明显。
+
+        同一批内所有行共用同一个时间戳，与本项目「一轮采集 = 一个采样点」
+        的语义一致（同轮各指标本就同一时刻）。
+        """
+        items = [(d, m, float(v)) for d, m, v in rows if v is not None]
+        if not items:
+            return 0
+        now = int(time.time() * 1000)
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO metrics (ts, device_id, metric, value) "
+                "VALUES (?,?,?,?)",
+                [(now, d, m, v) for d, m, v in items],
+            )
+            self._conn.commit()
+            self._maybe_cleanup(int(time.time()))
+        return len(items)
+
     def _maybe_cleanup(self, now: int) -> None:
+        """按保留期清理过期行（分块删除，见 _CLEANUP_CHUNK）。
+
+        原先是一条 `DELETE FROM metrics WHERE ts < ?` 一次性删掉全部过期行。
+        当积压很大时（例如刚部署就继承了几千万行历史），这条语句要在一个
+        事务里删掉整个库的绝大部分：耗时长、长时间持锁，一旦进程重启就全部
+        回滚——于是过期行永远清不掉（实测线上库里 5 天保留期下积压了 29 天
+        → 2.5GB）。改为每轮最多删 _CLEANUP_MAX_ROWS 行、每块独立提交，
+        这样任何一次中断都只回滚一小块，清理由后续轮次继续推进。
+
+        删除量本身也要有上限：清理是在采集写入路径上同步调用的，不能让它
+        把一轮采集拖长。剩余积压留给下一轮（_cleanup_every 之后）。
+        """
         if self.retention_days <= 0:
             return
         if now < self._next_cleanup:
             return
         self._next_cleanup = now + self._cleanup_every
         cutoff_ms = (now - self.retention_days * 86400) * 1000
-        self._conn.execute("DELETE FROM metrics WHERE ts < ?", (cutoff_ms,))
-        self._conn.commit()
+        removed = 0
+        while removed < _CLEANUP_MAX_ROWS:
+            # 用完整主键 (ts,device_id,metric) 定位：ts 是毫秒时间戳且**不唯一**
+            # （同一轮采集的所有指标共用同一 ts），只按 ts 删除会连其他设备的
+            # 同刻数据一起删掉。DELETE 的内层 SELECT 用 LIMIT 限制单块大小。
+            cur = self._conn.execute(
+                "DELETE FROM metrics WHERE (ts, device_id, metric) IN ("
+                " SELECT ts, device_id, metric FROM metrics"
+                " WHERE ts < ? LIMIT ?)",
+                (cutoff_ms, _CLEANUP_CHUNK),
+            )
+            self._conn.commit()
+            n = cur.rowcount
+            removed += n
+            # 结束条件用「是否还有过期行」而非 rowcount < CHUNK：内层 SELECT 的
+            # LIMIT 计的是候选行数，而主键完全匹配后 rowcount 可能略小，
+            # 用它判断会提前退出、留下残留。
+            if not self._conn.execute(
+                    "SELECT 1 FROM metrics WHERE ts < ? LIMIT 1",
+                    (cutoff_ms,)).fetchone():
+                break
+            if n == 0:
+                break
 
     def series(self, device_id: str, metric: str,
                start_ts: int | None = None, end_ts: int | None = None,
