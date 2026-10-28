@@ -259,6 +259,10 @@ header h1 { font-size: var(--fs-xl); }
 .overview-card:hover { border-color: var(--accent); }
 .overview-card.is-active { border-color: var(--accent); box-shadow: var(--shadow), 0 0 0 1px var(--accent) inset; }
 .overview-card.is-offline { opacity: .6; }
+/* 单轮采集超时（还没到「离线」）：给黄条而不是灰红，避免一次抖动就整卡变暗 */
+.overview-card.is-slow { border-color: var(--warn); }
+.overview-card.is-slow::before { background: var(--warn); }
+.ov-host.is-slow { color: var(--warn); }
 /* 健康状态色条（左侧竖条） */
 .overview-card::before {
   content: ""; position: absolute; left: 0; top: var(--pad-sm); bottom: var(--pad-sm);

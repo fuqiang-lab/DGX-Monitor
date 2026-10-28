@@ -142,14 +142,14 @@ def test_config_save_dashboard_charts(flask_app):
     """保存用户勾选的图表子集，GET 回读一致且热应用。"""
     client = flask_app.test_client()
     cur = client.get("/api/config").get_json()
-    cur["dashboard"] = {"charts": ["cpu", "mem", "tokrate"]}
+    cur["dashboard"] = {"charts": ["cpu", "mem", "net"]}
     r = client.put("/api/config", json=cur)
     assert r.status_code == 200
     assert r.get_json()["ok"] is True
     got = client.get("/api/config").get_json()
-    assert got["dashboard"]["charts"] == ["cpu", "mem", "tokrate"]
+    assert got["dashboard"]["charts"] == ["cpu", "mem", "net"]
     rt = app_mod.get_runtime()
-    assert rt.cfg["dashboard"]["charts"] == ["cpu", "mem", "tokrate"]
+    assert rt.cfg["dashboard"]["charts"] == ["cpu", "mem", "net"]
 
 
 def test_config_save_dashboard_empty_keeps_empty(flask_app):

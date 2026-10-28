@@ -138,7 +138,7 @@ def test_tick_stores_cpu_gpu_temp_history(monkeypatch, flask_app):
     rt = app_mod.get_runtime()
     clock = {"t": 1000.0}
 
-    def fake_collect():
+    def fake_collect(timeout=None):
         return {
             "online": True,
             "cpu": {"usage": 10.0},                       # 无传感器温度
@@ -151,7 +151,7 @@ def test_tick_stores_cpu_gpu_temp_history(monkeypatch, flask_app):
     monkeypatch.setattr(rt.collectors["spark01"], "collect", fake_collect)
     # spark02 无温度数据（在线但缺少温度来源）
     monkeypatch.setattr(rt.collectors["spark02"], "collect",
-                        lambda: {"online": True, "cpu": {}, "gpu": {},
+                        lambda timeout=None: {"online": True, "cpu": {}, "gpu": {},
                                  "ram": {}, "hardware": {"temps": {}},
                                  "network": {"interfaces": []}})
     monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", lambda *a, **k: {
@@ -176,7 +176,7 @@ def test_tick_stores_disk_and_gpu_power(monkeypatch, flask_app):
     rt = app_mod.get_runtime()
     clock = {"t": 1000.0}
 
-    def fake_collect():
+    def fake_collect(timeout=None):
         return {
             "online": True,
             "cpu": {"usage": 10.0, "temperature": 61.0},
@@ -192,7 +192,7 @@ def test_tick_stores_disk_and_gpu_power(monkeypatch, flask_app):
 
     monkeypatch.setattr(rt.collectors["spark01"], "collect", fake_collect)
     monkeypatch.setattr(rt.collectors["spark02"], "collect",
-                        lambda: {"online": True, "cpu": {}, "gpu": {},
+                        lambda timeout=None: {"online": True, "cpu": {}, "gpu": {},
                                  "ram": {}, "hardware": {"temps": {}},
                                  "storage": [], "network": {"interfaces": []}})
     monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", lambda *a, **k: {

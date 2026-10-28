@@ -19,6 +19,13 @@ Flask dashboard that monitors a DGX Spark cluster over SSH (paramiko) plus a Dee
   - **启动后要验证真的能访问**，不能只看进程还在——端口没监听也算失败，
     否则会误报「已启动」而用户打开页面是空的。端口被占时要**拒绝启动**并列出占用进程。
   - **stop 要等端口真正释放**再去 restart，固定 sleep 在慢机器上不够。
+    `stop` 在端口仍被占用时必须返回非 0，`restart` 据此中止——否则会「报重启完成」但实际撞端口没起来。
+  - **退出码要透传**：`dgx-monitor.cmd` 结尾的 `pause`/`endlocal` 会把 errorlevel 归零，
+    必须 `set "RC=%errorlevel%"` + `endlocal & exit /b %RC%`，且 `pause` 只在无参数（双击）时执行。
+  - `status` 的「是否运行」判定必须与菜单一致（PID 存活 **或** 端口被占用），只看 PID 会漏掉游离进程。
+  - **换行符由 `.gitattributes` 固定**：`*.sh` = LF（CRLF 的 `#!/bin/sh` 在容器里报
+    `$'\r': command not found`，服务直接起不来）、`*.cmd` = CRLF（cmd.exe 不认 LF-only，
+    多个标签会被拼成一行执行）。`.cmd` 里**只写 ASCII**：GBK 控制台下 UTF-8 中文注释会被截断成命令。
   - 兜底清理端口时**绝不杀自己**（`$PID` / `os.getpid()`、`os.getppid()`）。
   - 中文 Windows 控制台是 GBK：脚本里的 **Python 片段**若 `print` 非 GBK 字符
     （如 `⚠`）会抛 `UnicodeEncodeError` 让整段诊断输出消失。走 `sys.stdout.buffer`
@@ -31,7 +38,7 @@ Flask dashboard that monitors a DGX Spark cluster over SSH (paramiko) plus a Dee
 ## Tests
 
 ```powershell
-python -m pytest tests/          # 253 tests, all offline — no SSH/network needed
+python -m pytest tests/          # 325 tests, all offline — no SSH/network needed
 ```
 
 - Every fixture builds a temp `config.json` and calls `app_mod.create_app(path, start_loop=False)` so the background collect thread never starts; teardown resets the process-global runtime with `app_mod.set_runtime(None)`.
@@ -85,13 +92,64 @@ python -m pytest tests/          # 253 tests, all offline — no SSH/network nee
   sparkline 各打一次 `/api/history/<dev>/<metric>`，详情区展开时每轮 20 个 HTTP；
   批量后 1 个。`refreshSparks()` 保留逐个请求的兜底路径（老后端）。
   `poll()` 在 `document.hidden` 时空转，`visibilitychange` 回前台立即补刷。
+- **电源授权探测必须异步**（`app._refresh_power_auth`）。`check_power_auth` 是
+  每台一条 SSH（`sudo -n -l`），以前在 `_tick` 里**串行**跑，超时还是 20s：
+  链路一抖就是 3×20s，历史库实测 61.7 / 70.9s 的面板空档。现在 `_tick` 只按
+  30s 周期**触发后台线程**（上一轮没跑完就跳过，`_POWER_PROBE_STALE=120` 兜底
+  永不返回的探测），本轮采集照常发布。因此 `power_auth` 初值是 **`None`（未探测）**
+  而不是 `False`——前端只有 `=== false` 才显示「电源未授权」，否则启动瞬间会误报。
+  `check_power_auth` 超时 5s、`check_systemctl_auth` 10s（原 20s / 25s），理由同上。
+
+## 采集超时 ≠ 设备离线（改动前务必对照）
+
+面板上那句「⚠ 无法连接：SSH 命令超时（>8s）」曾经同时代表几件完全不同的事，
+用户第一反应是「网络坏了」，而实际下一轮往往就恢复了。四层处理：
+
+0. **子进程 stdin 必须 `DEVNULL`**（`ssh._exec_system` 的 `Popen`）——**这是真凶**。
+   2026-10 真机用 `DGXM_SSH_TRACE=1` 抓到 `ssh -v` 的尾巴：
+
+   ```
+   debug1: client_input_channel_req: channel 0 rtype exit-status reply 0
+   debug1: client_input_channel_req: channel 0 rtype eow@openssh.com reply 0
+   ```
+
+   远端命令**早已跑完**（exit-status 0 + eow 都收到了），ssh 客户端却不肯退出：
+   它在等 stdin。面板是后台进程，继承来的 stdin 往往是「永不 EOF」的管道
+   （`Start-Process -WindowStyle Hidden`／父 shell 退出后尤其如此），于是每条
+   命令都要熬到超时被 taskkill —— 现象就是**所有设备一起超时、整卡变红**，
+   日志只剩 8.2s / 5.2s 的 `慢命令`，还留下一堆「父进程已死、ssh 还连着」的
+   孤儿和远端 stale `sshd: user@notty` 会话。改成 `stdin=subprocess.DEVNULL`
+   后 ssh 立刻读到 EOF，完成即退出：实测 0.4~1.1s，200 秒 50 次采样 0 失败。
+   **别删这一行**，`tests/test_ssh_pool.py::test_exec_system_passes_devnull_stdin`
+   会卡住。排查同类问题用 `DGXM_SSH_TRACE=1`（会加 `-v` 并打印 start/end/TIMEOUT
+   与远端 stderr 尾巴，默认关闭）。
+
+1. **目的地改写**（`ssh._system_ssh_argv`）：设备配了 `host`（IP 字面量）时，
+   ssh 的**主机名参数仍是 alias**（保住 `~/.ssh/config` 里 `Host <alias>` 段的
+   `User` / `IdentityFile`），另加 `-o HostName=<ip>` 改目的地、
+   `-o HostKeyAlias=<alias>` 让 known_hosts 仍按别名校验。
+   原因：alias 是 `*.local`，每条命令都要走一次 mDNS，而**DNS 解析阶段不受
+   `ConnectTimeout` 约束**——回包一丢就吃满整个命令预算。真机实测 alias 偶尔
+   8s+，换 IP 稳定 0.4s。`_ip_literal()` 只认 IP，域名不覆盖（可能是过期名字，
+   而别名还能通过 mDNS 解析）。
+2. **错误分类**（`ssh.ERROR_KINDS` / `error_kind()`）：returncode → `timeout`
+   （-1）/ `auth`（-5）/ `connect`（-7）/ `env` / `exec` / `config` / `session`。
+   `collector.collect` 的离线结果带 `error_kind`，`_tick` 写进 `state[*].error_kind`
+   与 `fail_count`（成功清零），`/api/overview` 的 `status` 多出
+   `errorKind` / `failCount` / `state`。
+3. **服务端定档**（`app._device_status`，`OFFLINE_AFTER_FAILURES = 2`）：
+   `state = "timeout"` 仅当「本轮超时 **且** 连续失败 < 2」，其余一律 `"offline"`。
+   `health` 口径不变（超时仍是 `offline`），前端只按 `state` 换文案与配色：
+   黄条 `.overview-card.is-slow` + 「⏱ 本轮采集超时，正在重试」 vs 灰红
+   `.is-offline` + 按 `errorKind` 分流的「认证失败 / 无法连接 / 配置错误」。
+   **别再让前端自己判断 `error` 字符串**——分类只在后端做一次。
 
 ## Architecture (the parts that are easy to get wrong)
 
-- `app.py` is the only entrypoint. `create_app()` builds the Flask app and a `Runtime` (dgx_monitor/runtime.py) held in a process-global via `get_runtime()`/`set_runtime()`. `PUT /api/config` hot-applies by constructing a **new** `Runtime` and swapping it.
-- Two metric stores run in parallel per sample: in-memory `MetricsStore` (ring buffer for realtime sparklines) and `SQLiteStore` (durable history). **SQLite timestamps are milliseconds internally; every query/API returns seconds.**
-- `collector.py` builds a shell probe script per device; the probe differs by `role` — head queries `systemctl is-active dspark-vllm.service`, workers use a `roll-managed` marker (their inference service is head-managed, never query systemd there). `parse_probe`/`parse_metrics` are the unit-tested parsers.
-- SSH (`dgx_monitor/ssh.py`): paramiko when a device has `host` + `password`/`key_file`; otherwise falls back to system `ssh` with the NVIDIA Sync alias (`DGX-Spark0x`). Gotcha: paramiko `read(timeout)` treats the arg as a **byte count**, not a timeout — call `read()` with no args.
+- `app.py` is the only entrypoint. `create_app()` builds the Flask app and a `Runtime` (dgx_monitor/runtime.py) held in a process-global via `get_runtime()`/`set_runtime()`. `PUT /api/config` hot-applies via `rt.reload(new_cfg)`（**不要**再换一个新的 `Runtime`：那会丢任务历史并泄漏 SQLite 连接）。保存语义是「提交什么改什么」（`_deep_merge` / `_merge_devices`），写盘走同目录临时文件 + `os.replace` 原子替换。
+- Two metric stores run in parallel per sample: in-memory `MetricsStore` (ring buffer for realtime sparklines) and `SQLiteStore` (durable history). **SQLite timestamps are milliseconds internally; every query/API returns seconds.** `series(..., limit=n)` 截断的是**最近** n 个点（先 `ORDER BY ts DESC` 取再升序返回），不是最早的 n 个。
+- `collector.py` builds a shell probe script per device; the probe differs by `role` — head 用 `unit_pattern`（默认 `dspark-*,dsv41*`）派生的正则查 service 状态（多个 unit 任一 active 即 active），workers 用 `roll-managed` marker（它们的推理服务由 head 管理，绝不在 worker 上查 systemd）。**别再硬编码 `dspark-vllm.service`**：本项目实际跑的是 `dsv41.service`。`parse_probe`/`parse_metrics` 是单元测试的解析器。
+- SSH (`dgx_monitor/ssh.py`): paramiko when a device has `host` + `password`/`key_file`; otherwise falls back to system `ssh` with the NVIDIA Sync alias (`DGX-Spark0x`)。系统路径下若 `host` 是 IP 字面量，改用 `_system_ssh_argv` 的 `-o HostName=<ip> -o HostKeyAlias=<alias>` 直连 IP；Popen **必须** `stdin=DEVNULL`（否则 ssh 收完结果仍挂在 stdin 上等 EOF，见上文「采集超时 ≠ 设备离线」）。Gotcha: paramiko `read(timeout)` treats the arg as a **byte count**, not a timeout — call `read()` with no args. 建连握手必须在全局 `_pool_lock` **之外**（按设备 `_conn_locks` 串行化），否则一台设备 8s 握手会把其余设备全堵住。
 - Inference-service status: direct LAN API first, SSH curl on the head node as fallback. `vllm._head_cfg_of` falls back to the first `role=head` device when `vllm.head_device` is stale (device ids get renamed more often than config does).
 
 ## 引擎适配：vLLM / SGLang（改动前务必对照）
@@ -198,6 +256,8 @@ python -m pytest tests/          # 253 tests, all offline — no SSH/network nee
   失败行加 `.is-failed` 标红；首轮 poll 只登记历史失败、不补弹窗。
 - `power_auth=false` 的设备**不再 disabled 按钮**，而是保留可点、点击后弹「未授权 + 修复命令」，
   设备行加 `.is-noauth`（虚线边框 + 「电源未授权」徽标）。直接置灰会让人以为按钮坏了。
+  注意 `power_auth` 有三态：`true` / `false` / **`null`（后台探测尚未回结果）**，
+  前端只把 `=== false` 当未授权——写成 `!d.power_auth` 会在启动瞬间误报。
 - `renderServiceControlMode()` 每次都要显式重置按钮 `disabled`（含 `!units.length` 的早退分支）：
   早退分支若不重置，上一轮因授权/activating 置灰的按钮会永远禁用，从现象看就是「控制坏了」。
 - unit 处于 systemd `activating`（oneshot 启动中）时禁用 `start` 按钮并给出 `is-warn` 提示，

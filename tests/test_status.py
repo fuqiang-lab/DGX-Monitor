@@ -84,7 +84,8 @@ def _install(monkeypatch, clock, devs):
     monkeypatch.setattr(app_mod.time, "time", lambda: clock["t"])
     rt = app_mod.get_runtime()
     for did, data in devs.items():
-        monkeypatch.setattr(rt.collectors[did], "collect", (lambda d: (lambda: d))(data))
+        monkeypatch.setattr(rt.collectors[did], "collect",
+                            (lambda d: (lambda timeout=None: d))(data))
 
 
 def test_overview_exposes_sparkdash_status(monkeypatch, flask_app):
@@ -187,3 +188,84 @@ def test_device_metrics_cover_sparkdash_domains(monkeypatch, flask_app):
     assert rt.store.series("spark01", "fan_rpm") == []
     # 离线设备不产生指标
     assert rt.store.series("spark02", "cpu_pct") == []
+
+
+# ─── 「单轮超时」与「真的离线」必须区分开 ────────────────────────────────
+
+def _flaky_tick(monkeypatch, clock, spark01_results):
+    """让 spark01 按顺序返回给定的采集结果，spark02 始终正常。"""
+    monkeypatch.setattr(app_mod.vllm_mod, "fetch_status",
+                        lambda *a, **k: {"reachable": False, "metrics": {}})
+    # 电源授权探测是后台线程，这里一并挡掉（单测必须全离线）
+    monkeypatch.setattr(app_mod, "check_power_auth", lambda d, s: True)
+    monkeypatch.setattr(app_mod.time, "time", lambda: clock["t"])
+    seq = list(spark01_results)
+
+    def fake_collect(collector, timeout=None):
+        if collector.device_id == "spark01":
+            return seq.pop(0) if seq else {"online": True, "cpu": {"usage": 1.0}}
+        return {"online": True, "cpu": {"usage": 1.0}}
+
+    monkeypatch.setattr(app_mod, "_collect_device", fake_collect)
+
+
+def test_single_timeout_is_retrying_not_offline(monkeypatch, flask_app):
+    """单轮超时只标「重试中」（state=timeout），连续 2 轮失败才判离线。
+
+    历史问题：一次 mDNS/链路抖动就让卡片整块变红并写着「无法连接」，
+    与实际「下一轮就恢复」的行为对不上，告警噪音极大。
+    """
+    clock = {"t": 1000.0}
+    timeout = {"online": False, "error": "SSH 命令超时（>8s）", "error_kind": "timeout"}
+    _flaky_tick(monkeypatch, clock, [timeout])
+
+    app_mod._tick()
+    st = flask_app.test_client().get("/api/overview").get_json()["devices"]["spark01"]["status"]
+    assert st["state"] == "timeout"
+    assert st["errorKind"] == "timeout"
+    assert st["failCount"] == 1
+    assert st["health"] == "offline"      # 健康档位口径不变，仍然是 offline
+
+    # 第二轮仍超时 → 判成真离线
+    _flaky_tick(monkeypatch, clock, [timeout])
+    app_mod._tick()
+    st = app_mod.get_runtime().state["devices"]["spark01"]["status"]
+    assert st["state"] == "offline"
+    assert st["failCount"] == 2
+
+    # 恢复后计数清零
+    _flaky_tick(monkeypatch, clock, [{"online": True, "cpu": {"usage": 1.0}}])
+    app_mod._tick()
+    rt = app_mod.get_runtime()
+    assert rt.state["devices"]["spark01"]["online"] is True
+    assert rt.state["devices"]["spark01"]["fail_count"] == 0
+    assert rt.state["devices"]["spark01"]["error_kind"] is None
+
+
+def test_auth_failure_is_offline_immediately(monkeypatch, flask_app):
+    """认证失败不是「稍后重试」：一次就按离线处理，且带上类别供 UI 显示。"""
+    clock = {"t": 1000.0}
+    _flaky_tick(monkeypatch, clock, [{
+        "online": False, "error": "SSH 认证失败: bad key", "error_kind": "auth"}])
+    app_mod._tick()
+    st = app_mod.get_runtime().state["devices"]["spark01"]["status"]
+    assert st["state"] == "offline"
+    assert st["errorKind"] == "auth"
+    assert st["failCount"] == 1
+
+
+def test_frontend_consumes_error_kind():
+    """前端必须按 errorKind/failCount 区分「重试中」与「无法连接」。
+
+    纯静态检查：这类文案分流只能在 JS 里做，后端契约（status.state /
+    errorKind / failCount）由上面的用例保证。
+    """
+    from pathlib import Path
+    js = (Path(__file__).resolve().parents[1] / "static" / "app.js").read_text(
+        encoding="utf-8")
+    assert "errorKind" in js, "前端没有消费 status.errorKind，超时会被报成无法连接"
+    assert "is-slow" in js, "缺少「重试中」的黄色卡片样式分支"
+    assert "本轮采集超时" in js
+    css = (Path(__file__).resolve().parents[1] / "static" / "style.css").read_text(
+        encoding="utf-8")
+    assert ".overview-card.is-slow" in css

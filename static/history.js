@@ -169,8 +169,12 @@
 
   /* 导出 CSV。后端 /api/persist/export.csv 支持 device_id 与 metric 都传
    * 逗号分隔的多值（见 app.py 的 docstring），因此优先用多选框里勾中的项；
-   * 一个都没勾时退回当前下拉选中的单项，保证老用法不变。 */
-  function exportCsv(all) {
+   * 一个都没勾时退回当前下拉选中的单项，保证老用法不变。
+   *
+   * 必须走 apiFetch 取 blob，不能直接 `window.location.href = url`：
+   * 配置 auth.token 后，浏览器导航不会带 Authorization 头，导出只会得到
+   * 401 页面（还会把当前页面导航走）。 */
+  async function exportCsv(all) {
     const devices = selectedValues("h-device");
     const metrics = selectedValues("h-metric");
     const device = devices.length ? devices : [$("h-device").value].filter(Boolean);
@@ -183,7 +187,20 @@
       if ($("h-start").value) url += "&start=" + encodeURIComponent($("h-start").value);
       if ($("h-end").value) url += "&end=" + encodeURIComponent($("h-end").value);
     }
-    window.location.href = url;
+    try {
+      const r = await apiFetch(url);
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const blob = await r.blob();
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "");
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "dgx-metrics-" + stamp + ".csv";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 0);
+    } catch (e) {
+      msg("导出失败: " + e.message, false);
+    }
   }
 
   function selectedValues(id) {
@@ -197,7 +214,11 @@
   $("h-clear").addEventListener("click", async () => {
     if (!window.confirm("确定清空全部持久化历史数据？此操作不可恢复。")) return;
     try {
-      const r = await apiFetch("/api/persist/clear");
+      const r = await apiFetch("/api/persist/clear", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
       const data = await r.json();
       msg(data.message || (r.ok ? "已清空" : "HTTP " + r.status), r.ok);
       loadMeta();

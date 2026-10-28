@@ -85,17 +85,24 @@ def test_exec_system_passes_controlmaster_options(monkeypatch, posix_paths):
     seen: dict = {}
 
     class _P:
+        # _exec_system 走 Popen + communicate：替身要提供这两样
         returncode = 0
-        stdout = "ok"
-        stderr = ""
+        pid = 4242
 
-    def fake_run(cmd, **kw):
+        def communicate(self, timeout=None):
+            return b"ok", b""
+
+        def poll(self):
+            return 0
+
+    def fake_popen(cmd, **kw):
         seen["cmd"] = cmd
         return _P()
 
-    monkeypatch.setattr(ssh.subprocess, "run", fake_run)
+    monkeypatch.setattr(ssh.subprocess, "Popen", fake_popen)
     res = ssh._exec_system("fq-dgx-01.local", "echo ok", 30, 8, True)
     assert res.ok
+    assert res.stdout == "ok"
     joined = " ".join(seen["cmd"])
     assert "ControlMaster=auto" in joined
     assert "ControlPath=" in joined
@@ -110,18 +117,70 @@ def test_exec_system_omits_controlmaster_on_windows(monkeypatch):
 
     class _P:
         returncode = 0
-        stdout = "ok"
-        stderr = ""
+        pid = 4242
 
-    def fake_run(cmd, **kw):
+        def communicate(self, timeout=None):
+            return b"ok", b""
+
+        def poll(self):
+            return 0
+
+    def fake_popen(cmd, **kw):
         seen["cmd"] = cmd
         return _P()
 
-    monkeypatch.setattr(ssh.subprocess, "run", fake_run)
+    monkeypatch.setattr(ssh.subprocess, "Popen", fake_popen)
     ssh._exec_system("fq-dgx-01.local", "echo ok", 30, 8, True)
     joined = " ".join(seen["cmd"])
     assert "ControlMaster" not in joined
     assert "ControlPath" not in joined
+
+
+# ─── 超时必须真正回收子进程 ──────────────────────────────────────────────
+
+def test_exec_system_timeout_kills_child(monkeypatch):
+    """命令超时后必须杀掉子进程并返回 -1，不能留下孤儿。
+
+    回归用例：_tick 用 shutdown(wait=False) 放弃等待后立刻进下一轮，
+    若超时的 ssh 不被回收，就会累积成「父进程已死、ssh 仍连着」的孤儿
+    （实测 12 个孤儿 + 远端 17 个已认证但命令未执行的 sshd 会话），
+    最终把后续每一轮采集都拖成超时。
+    """
+    killed: dict = {}
+
+    class _P:
+        returncode = None
+        pid = 4242
+
+        def communicate(self, timeout=None):
+            import subprocess as _sp
+            raise _sp.TimeoutExpired(cmd="ssh", timeout=timeout)
+
+        def poll(self):
+            return None          # 仍在运行 → _kill_tree 必须出手
+
+        def kill(self):
+            killed["kill"] = True
+
+    monkeypatch.setattr(ssh.subprocess, "Popen", lambda cmd, **kw: _P())
+    monkeypatch.setattr(ssh, "_kill_tree", lambda p: killed.setdefault("tree", p.pid))
+
+    res = ssh._exec_system("fq-dgx-01.local", "sleep 999", 1, 8, True)
+
+    assert res.returncode == -1
+    assert "超时" in res.stderr
+    assert killed.get("tree") == 4242, "超时后必须回收子进程"
+
+
+def test_exec_system_reports_missing_ssh(monkeypatch):
+    """没有 ssh 命令时返回 -2 且带明确提示（不能抛异常）。"""
+    def boom(cmd, **kw):
+        raise FileNotFoundError()
+
+    monkeypatch.setattr(ssh.subprocess, "Popen", boom)
+    res = ssh._exec_system("fq-dgx-01.local", "echo ok", 10, 8, True)
+    assert res.returncode == -2
+    assert "ssh" in res.stderr
 
 
 # ─── 常驻连接的复用 / 重建 ───────────────────────────────────────────────
@@ -192,6 +251,42 @@ def test_paramiko_reuses_one_connection_across_calls(monkeypatch):
         assert r.ok and r.stdout == "hello"
     assert _COUNTS["connect"] == 1, "5 次调用应只握手 1 次"
     assert ssh.pool_size() == 1
+
+
+def test_handshakes_do_not_serialize_across_devices(monkeypatch):
+    """一台设备握手慢不能堵住其它设备。
+
+    回归：旧实现把 `_connect()` 放在全局 `_pool_lock` 里，三台设备首轮
+    串行握手（~1.1s × 3）；一台网络差（8s 超时）时其余设备整轮都在等它。
+    """
+    gate = threading.Event()
+    started = threading.Event()
+    order: list[str] = []
+
+    class _C(_FakeClient):
+        def connect(self, host, *a, **kw):
+            if host == "10.0.0.1":
+                started.set()
+                gate.wait(5)          # 模拟慢握手
+                order.append("slow")
+            else:
+                order.append("fast")
+
+    monkeypatch.setattr(ssh.paramiko, "SSHClient", _C)
+
+    slow = threading.Thread(
+        target=lambda: ssh._get_conn({"id": "a", "host": "10.0.0.1"}, 8),
+        daemon=True)
+    slow.start()
+    assert started.wait(2), "慢设备未开始握手"
+
+    # 慢设备还卡在握手里，另一台必须能立刻建连返回
+    ssh._get_conn({"id": "b", "host": "10.0.0.2"}, 8)
+    assert order == ["fast"], "快设备被慢设备的握手锁住了"
+    gate.set()
+    slow.join(5)
+    assert order == ["fast", "slow"]
+    assert ssh.pool_size() == 2
 
 
 def test_dead_connection_is_rebuilt(monkeypatch):
@@ -312,3 +407,150 @@ def test_run_routes_by_credentials(monkeypatch):
 
     ssh.run({"id": "b", "host": "1.2.3.4", "alias": "b.local", "password": "x"}, "cmd")
     assert calls[-1] == "paramiko", "有密码应走 paramiko"
+
+
+def test_run_without_user_does_not_crash(monkeypatch):
+    """设备缺 user 时不能抛 TypeError。
+
+    旧实现 `alias or (user + "@" + host)` 在 user 为 None 时会执行
+    `None + "@"`，整台设备直接采集失败（错误信息只有「无效的主机配置」）。
+    """
+    seen: list[str] = []
+    monkeypatch.setattr(ssh, "_exec_system",
+                        lambda h, *a, **k: seen.append(h) or ssh.SSHResult(0, "", ""))
+
+    ssh.run({"id": "a", "host": "1.2.3.4"}, "cmd")          # 无 user、无 alias
+    assert seen[-1] == "1.2.3.4"
+
+    ssh.run({"id": "b", "host": "1.2.3.4", "user": "fuqiang"}, "cmd")
+    assert seen[-1] == "fuqiang@1.2.3.4"
+
+    ssh.run({"id": "c", "host": "1.2.3.4", "user": "fuqiang",
+             "alias": "c.local"}, "cmd")
+    assert seen[-1] == "c.local", "alias 优先（NVIDIA Sync 生成的 Host 条目）"
+
+
+# ─── 目的地改写：绕开每次调用的 mDNS 解析 ────────────────────────────────
+
+def test_system_argv_rewrites_destination_to_ip():
+    """有管理 IP 时必须改连 IP（别名仍作主机名参数，保住 config 里的 key/user）。
+
+    背景：别名是 `*.local`，每条命令都要走一次 mDNS，而 DNS 解析不受
+    ConnectTimeout 约束——回包一丢就吃满整个命令预算（实测 8s+
+    「SSH 命令超时」），换 IP 后稳定 0.4s。
+    """
+    argv = ssh._system_ssh_argv("fq-dgx-01.local", "cmd", 8, True, None,
+                                connect_host="192.168.0.86")
+    assert "HostName=192.168.0.86" in argv
+    assert "HostKeyAlias=fq-dgx-01.local" in argv
+    # 主机名参数必须仍是别名：否则 ~/.ssh/config 的 Host 段失配，IdentityFile 丢失
+    assert argv[-2] == "fq-dgx-01.local"
+    assert argv[-1] == "cmd"
+
+
+def test_system_argv_keeps_alias_without_ip():
+    argv = ssh._system_ssh_argv("DGX-Spark01", "cmd", 8, True, None)
+    assert not any(a.startswith("HostName=") for a in argv)
+    assert argv[-2] == "DGX-Spark01"
+
+
+def test_ip_literal_only_accepts_addresses():
+    assert ssh._ip_literal("192.168.0.86") == "192.168.0.86"
+    assert ssh._ip_literal("fe80::1") == "fe80::1"
+    assert ssh._ip_literal("") is None
+    # 域名不覆盖：可能是过期的名字，而别名还能通过 mDNS 解析
+    assert ssh._ip_literal("fq-dgx-01.local") is None
+
+
+def test_run_passes_ip_override_for_alias_devices(monkeypatch):
+    """alias + IP 的设备走系统 ssh 时，要把 IP 作为目的地覆盖传下去。"""
+    seen: dict = {}
+
+    def fake(h, cmd, timeout, ct, batch, connect_host=None):
+        seen.update(h=h, connect_host=connect_host)
+        return ssh.SSHResult(0, "", "")
+
+    monkeypatch.setattr(ssh, "_exec_system", fake)
+
+    ssh.run({"id": "a", "host": "192.168.0.86", "alias": "a.local"}, "cmd")
+    assert seen == {"h": "a.local", "connect_host": "192.168.0.86"}
+
+    ssh.run({"id": "a", "alias": "a.local"}, "cmd")     # 没有 IP 时不做覆盖
+    assert seen["connect_host"] is None
+
+
+# ─── 错误分类（面板据此区分「重试中」与「真的连不上」） ──────────────────
+
+def test_error_kind_mapping():
+    assert ssh.error_kind(ssh.SSHResult(0, "ok", "")) == ""
+    assert ssh.error_kind(ssh.SSHResult(-1, "", "SSH 命令超时（>8s）")) == "timeout"
+    assert ssh.error_kind(ssh.SSHResult(-5, "", "SSH 认证失败")) == "auth"
+    assert ssh.error_kind(ssh.SSHResult(-7, "", "SSH 连接失败")) == "connect"
+    assert ssh.error_kind(ssh.SSHResult(-9, "", "未知")) == "ssh"
+
+
+# ─── 子进程的 stdin 必须 DEVNULL（「命令超时」的真正成因） ─────────────────
+
+class _FakeProc:
+    """够用就行的 Popen 替身：communicate 立即返回成功。"""
+    pid = 4242
+    returncode = 0
+
+    def __init__(self):
+        self.timeouts = []
+
+    def communicate(self, timeout=None):
+        self.timeouts.append(timeout)
+        return b"ok", b""
+
+    def poll(self):
+        return 0
+
+
+def _patch_popen(monkeypatch) -> dict:
+    seen: dict = {}
+
+    def fake_popen(cmd, **kw):
+        seen["cmd"] = cmd
+        seen.update(kw)
+        return _FakeProc()
+
+    monkeypatch.setattr(ssh.subprocess, "Popen", fake_popen)
+    return seen
+
+
+def test_exec_system_passes_devnull_stdin(monkeypatch):
+    """系统 ssh 的 stdin 必须显式指向 DEVNULL，绝不能继承父进程。
+
+    这是「面板整卡变红 + 日志全是 SSH 命令超时（>8s）」的真凶（2026-10 真机，
+    `DGXM_SSH_TRACE=1` 抓到的 ssh -v）：
+
+        debug1: client_input_channel_req: channel 0 rtype exit-status reply 0
+        debug1: client_input_channel_req: channel 0 rtype eow@openssh.com reply 0
+
+    远端命令早已跑完（exit-status 0 + eow 都收到了），**ssh 客户端却不肯退出**，
+    它在等 stdin。面板是后台进程，继承来的 stdin 往往是「永不 EOF」的管道，
+    于是每条命令都要熬到 8s 超时被强杀——现象就是所有设备一起超时、整卡变红，
+    同时留下一批「父进程已死、ssh 还连着」的孤儿和远端 stale sshd 会话。
+    给 DEVNULL 后 ssh 立刻读到 EOF，命令完成即退出（实测 0.4~1.1s）。
+    """
+    seen = _patch_popen(monkeypatch)
+    res = ssh._exec_system("some-host", "echo hi", 5, 3, True)
+    assert res.returncode == 0
+    assert seen["stdin"] is ssh.subprocess.DEVNULL, "stdin 被继承了（ssh 会挂在等 EOF 上）"
+    assert seen["stdout"] is ssh.subprocess.PIPE
+    assert seen["stderr"] is ssh.subprocess.PIPE
+
+
+def test_verbose_flag_only_in_trace_mode(monkeypatch):
+    """`-v` 只在 DGXM_SSH_TRACE 打开时加，正常运行不能被调试输出拖慢/污染。"""
+    seen = _patch_popen(monkeypatch)
+
+    monkeypatch.setattr(ssh, "_TRACE", False)
+    ssh._exec_system("h", "cmd", 5, 3, True)
+    assert "-v" not in seen["cmd"]
+
+    monkeypatch.setattr(ssh, "_TRACE", True)
+    ssh._exec_system("h", "cmd", 5, 3, True)
+    assert "-v" in seen["cmd"]
+    assert seen["cmd"][0] == "ssh", "-v 必须紧跟在 ssh 之后"

@@ -56,7 +56,7 @@ def test_slow_device_does_not_block_others(flask_app, monkeypatch):
 
     order: list[str] = []
 
-    def fake_collect(collector):
+    def fake_collect(collector, timeout=None):
         did = collector.device_id
         if did == "spark01":
             time.sleep(30)          # 模拟卡死的设备
@@ -87,7 +87,7 @@ def test_device_exception_is_isolated(flask_app, monkeypatch):
     monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", _ok_status)
     rt = app_mod.get_runtime()
 
-    def fake_collect(collector):
+    def fake_collect(collector, timeout=None):
         if collector.device_id == "spark01":
             raise RuntimeError("boom")
         return {"online": True, "cpu": {"usage": 2.0}}
@@ -104,7 +104,7 @@ def test_vllm_timeout_keeps_previous_status(flask_app, monkeypatch):
     """推理服务状态采集超时时应沿用上一轮结论，不能把面板刷成离线。"""
     rt = app_mod.get_runtime()
     monkeypatch.setattr(app_mod, "_collect_device",
-                        lambda c: {"online": True, "cpu": {"usage": 1.0}})
+                        lambda c, timeout=None: {"online": True, "cpu": {"usage": 1.0}})
 
     # 首轮：正常
     monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", _ok_status)
@@ -131,7 +131,7 @@ def test_vllm_timeout_without_previous_marks_unreachable(flask_app, monkeypatch)
     """首轮就超时时，没有可沿用的结论，应显式标为不可达而非留空。"""
     rt = app_mod.get_runtime()
     monkeypatch.setattr(app_mod, "_collect_device",
-                        lambda c: {"online": True, "cpu": {"usage": 1.0}})
+                        lambda c, timeout=None: {"online": True, "cpu": {"usage": 1.0}})
     monkeypatch.setattr(app_mod.vllm_mod, "fetch_status",
                         lambda *a, **k: (time.sleep(30), _ok_status())[1])
     app_mod._tick()
@@ -143,7 +143,7 @@ def test_tick_writes_metrics_to_both_stores(flask_app, monkeypatch):
     """一轮采集后，内存环缓冲与 SQLite 都必须拿到数据（批量写入路径）。"""
     monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", _ok_status)
     rt = app_mod.get_runtime()
-    monkeypatch.setattr(app_mod, "_collect_device", lambda c: {
+    monkeypatch.setattr(app_mod, "_collect_device", lambda c, timeout=None: {
         "online": True,
         "cpu": {"usage": 42.0, "temperature": 50.0, "draw": 5.0, "tdp": 65},
         "gpu": {"usage": 30.0, "temperature": 45.0,
@@ -173,3 +173,151 @@ def test_tick_writes_metrics_to_both_stores(flask_app, monkeypatch):
     assert rt.persist.series("spark01", "mem_pct")[-1][1] == 25.0
     # 动态磁盘指标（disk_pct_root）
     assert rt.persist.series("spark01", "disk_pct_root")[-1][1] == 42.0
+
+
+def test_tick_tolerates_device_missing_from_state(flask_app, monkeypatch):
+    """state 里缺某台设备时，该台应被补建，且不能连累其后的设备。
+
+    回归用例：_tick 原先先对 state["devices"][did] 下标赋值、之后才判断
+    `if did not in state["devices"]`，顺序颠倒。一旦 state 与 devices_cfg
+    不一致（热重载/设备集合变动），第一台就抛 KeyError，整个 for 循环中断——
+    现象是「一批设备永远不刷新」，很容易被误判成设备离线。
+    """
+    monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", _ok_status)
+    rt = app_mod.get_runtime()
+    # 模拟不一致：把第一台从 state 里摘掉（state 会少 spark01、多一个幽灵设备）
+    rt.state["devices"].pop("spark01")
+    rt.state["devices"]["ghost"] = {"id": "ghost", "name": "ghost", "role": "",
+                                    "online": False, "power_auth": False,
+                                    "data": None, "error": None}
+
+    monkeypatch.setattr(app_mod, "_collect_device", lambda c, timeout=None: {
+        "online": True, "cpu": {"usage": 1.0},
+        "sys": {"hostname": c.device_id, "uptime": "u", "load": "0", "cores": 20},
+    })
+
+    app_mod._tick()   # 修复前这里抛 KeyError
+
+    # 缺失的设备被补建并写入结果
+    assert rt.state["devices"]["spark01"]["online"] is True, "缺失设备应被补建"
+    assert rt.state["devices"]["spark01"]["status"]["health"] == "ok"
+    # 关键是「后续设备仍被写入」——这正是原 bug 的受害面
+    assert rt.state["devices"]["spark02"]["online"] is True, "后续设备被中途的 KeyError 连累"
+    # 幽灵设备不应产生影响，更不应被误当成采集结果
+    assert rt.state["devices"]["ghost"]["online"] is False
+
+
+def test_collect_timeout_follows_tick_budget(flask_app, monkeypatch):
+    """单台采集的命令超时必须服从本轮预算，而不是固定的 command_timeout。
+
+    回归用例：_tick 只用 fut.result(timeout=...) 放弃等待，底层 ssh 进程
+    仍按 command_timeout（默认 90s）继续跑。卡住的 ssh 因此跨轮累积，把
+    线程/子进程越堆越多。修复后由 _submit_collect 把「本轮剩余时间」折算
+    成**本次调用**的超时参数，命令会在本轮内自行超时并回收。
+    """
+    monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", _ok_status)
+    rt = app_mod.get_runtime()
+    seen: list[int] = []
+
+    def fake_collect(collector, timeout=None):
+        # 记录本次采集实际使用的命令超时
+        assert timeout is not None, "超时必须通过参数传入，不能改 collector.timeout"
+        seen.append(timeout)
+        return {"online": True, "cpu": {"usage": 1.0}}
+
+    monkeypatch.setattr(app_mod, "_collect_device", fake_collect)
+
+    app_mod._tick()
+
+    # 测试配置 command_timeout=10、interval=2 ⇒ budget=max(10, 4)=10
+    # 命令超时必须是「预算 - 余量」，因此严格小于配置的 10。
+    # （若实现退化成直接用 collector.timeout，这里会拿到 10 而失败）
+    assert seen, "采集未被调用"
+    assert all(t < 10 for t in seen), f"命令超时未服从本轮预算，仍是配置值: {seen}"
+    assert all(t >= 3 for t in seen), f"命令超时不应低于下限 3s: {seen}"
+    # 共享的 collector.timeout 不能被改写（上一轮卡住的 worker 可能还在跑，
+    # 两个线程同时改同一字段会互相覆盖）
+    for c in rt.collectors.values():
+        assert c.timeout == 10, "collector.timeout 被临时改写了（应改用参数传入）"
+
+
+# ─── 电源授权探测必须异步 ────────────────────────────────────────────────
+
+@pytest.fixture(autouse=True)
+def _quiet_power_auth(monkeypatch):
+    """默认把电源授权探测打桩成「立即放行」。
+
+    它现在是后台线程：真机路径会发 SSH，单测里必须挡住（本项目测试要求全离线）。
+    需要观察异步行为的用例在自己的函数体内再 patch 一次即可覆盖。
+    """
+    monkeypatch.setattr(app_mod, "check_power_auth", lambda d, s: True)
+    with app_mod._power_probe_lock:
+        app_mod._power_probe["running"] = False
+        app_mod._power_probe["started"] = 0.0
+    yield
+
+
+def _wait_power_probe_idle(timeout: float = 3.0) -> None:
+    """等后台探测线程收尾，避免用例之间互相污染。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with app_mod._power_probe_lock:
+            if not app_mod._power_probe["running"]:
+                return
+        time.sleep(0.02)
+
+
+def test_power_auth_probe_never_blocks_tick(flask_app, monkeypatch):
+    """电源授权探测不能出现在 _tick 的关键路径上。
+
+    回归用例：它原本在 _tick 里**串行**跑（每台一条 `sudo -n -l`，超时 20s），
+    链路一抖就把整轮采集卡成 3×20s——历史库实测 61.7 / 70.9s 的面板空档，
+    同期页面完全不动。现在只触发后台线程，本轮的采集结果照常发布。
+    """
+    monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", _ok_status)
+    monkeypatch.setattr(app_mod, "_collect_device",
+                        lambda c, timeout=None: {"online": True, "cpu": {"usage": 1.0}})
+
+    calls: list[str] = []
+    release = threading.Event()
+
+    def slow_check(dev_cfg, ssh_cfg):
+        calls.append(dev_cfg["id"])
+        release.wait(10)          # 模拟探测卡住（真实环境里由 timeout 兜底）
+        return True
+
+    monkeypatch.setattr(app_mod, "check_power_auth", slow_check)
+    rt = app_mod.get_runtime()
+    rt.last_power_check = 0.0     # 让本轮触发探测
+
+    start = time.time()
+    app_mod._tick()
+    elapsed = time.time() - start
+    assert elapsed < 2.5, f"_tick 被电源授权探测拖住了（{elapsed:.1f}s）"
+
+    # 后台线程确实起来了
+    deadline = time.time() + 2
+    while not calls and time.time() < deadline:
+        time.sleep(0.02)
+    assert calls, "电源授权探测的后台线程没有被启动"
+
+    # 上一次还没跑完时，即便又到了 30s 周期也不能再叠加一个
+    rt.last_power_check = 0.0
+    app_mod._tick()
+    assert len(calls) == 1, f"探测未完成却又起了一轮（{calls}）"
+
+    # 结果最终要写回 state（电源按钮的授权徽标依赖它）
+    release.set()
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        if rt.state["devices"]["spark01"].get("power_auth") is True:
+            break
+        time.sleep(0.02)
+    assert rt.state["devices"]["spark01"]["power_auth"] is True, "探测结果没有写回 state"
+    _wait_power_probe_idle()
+
+
+def test_power_auth_initial_value_is_unknown(flask_app):
+    """power_auth 初值是 None（未探测），不能是 False——否则启动瞬间误报未授权。"""
+    rt = app_mod.get_runtime()
+    assert rt.state["devices"]["spark01"]["power_auth"] is None

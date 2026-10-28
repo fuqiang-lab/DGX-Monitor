@@ -326,8 +326,17 @@ def test_persist_api_roundtrip(flask_app, monkeypatch):
     assert text.splitlines()[0] == "ts,datetime,device_id,metric,value"
     assert "spark01,cpu_temp" in text
 
-    # 清空
-    c = client.get("/api/persist/clear").get_json()
+    # 清空（破坏性操作，必须是 POST）
+    # 注：本应用把静态目录挂在根路径（/<path:filename>），GET 一个只注册了
+    # POST 的路由会落到静态兜底并返回 404（而不是 405）。两种都表示「没清」。
+    before = rt.persist.count()
+    assert client.get("/api/persist/clear").status_code in (404, 405)
+    assert rt.persist.count() == before, "GET 不得触达清库逻辑"
+    # 缺少 JSON 体的 POST 也要被 CSRF 守卫挡掉（415）
+    assert client.post("/api/persist/clear",
+                       data="x", content_type="text/plain").status_code == 415
+    assert rt.persist.count() == before
+    c = client.post("/api/persist/clear", json={}).get_json()
     assert c["ok"] is True
     assert rt.persist.count() == 0
 
@@ -337,6 +346,28 @@ def test_history_page_served(flask_app):
     r = app.test_client().get("/history")
     assert r.status_code == 200
     assert "历史数据查询" in r.get_data(as_text=True)
+
+
+def test_series_limit_returns_most_recent_points(flask_app, monkeypatch):
+    """limit 截断的必须是**最近**的 N 个点。
+
+    回归：`ORDER BY ts ASC LIMIT n` 在数据量超过 n 时只返回最老的一段，
+    长保留期的库上历史页/导出看到的是「很久以前」的数据。
+    """
+    app, _tmp = flask_app
+    rt = app_mod.get_runtime()
+    clock = {"t": 1_700_000_000.0}
+    monkeypatch.setattr("dgx_monitor.store.time.time", lambda: clock["t"])
+    for i in range(10):
+        clock["t"] = 1_700_000_000.0 + i
+        rt.persist.append("spark01", "cpu_temp", float(i))
+    pts = rt.persist.series("spark01", "cpu_temp", limit=3)
+    assert [v for _ts, v in pts] == [7.0, 8.0, 9.0]
+    # 时间序仍然升序（前端按顺序画线）
+    assert [ts for ts, _v in pts] == sorted(ts for ts, _v in pts)
+    # limit 足够大时返回全部
+    assert len(rt.persist.series("spark01", "cpu_temp", limit=100)) == 10
+    assert len(rt.persist.series("spark01", "cpu_temp")) == 10
 
 
 def test_config_includes_storage(flask_app):

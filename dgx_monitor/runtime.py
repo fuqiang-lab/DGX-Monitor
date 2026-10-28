@@ -5,6 +5,7 @@ PUT 配置时重建该 Runtime（新 collectors、新 generation），后台采�
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 import uuid
@@ -21,7 +22,7 @@ class Runtime:
         self.cfg: dict = cfg
         self.generation: int = 0
         self.state: dict = self._init_state(cfg)
-        self.store = MetricsStore(int(cfg.get("history_points", 600)))
+        self.store = MetricsStore(self._history_points(cfg))
         self.persist = SQLiteStore(
             cfg.get("storage", {}).get("db_path", "data/metrics.db"),
             retention_days=cfg.get("storage", {}).get("retention_days", 0),
@@ -33,9 +34,19 @@ class Runtime:
         self.last_power_check = 0.0
         self.fanboard = FanboardReporter(cfg, self.state)
 
+    @staticmethod
+    def _history_points(cfg: dict) -> int:
+        """内存环缓冲长度（至少 10）。手改配置成非数字时回退默认，避免启动即崩。"""
+        try:
+            return max(10, int(cfg.get("history_points", 600)))
+        except (TypeError, ValueError):
+            return 600
+
     def _init_collectors(self, cfg) -> dict:
         ssh_cfg = cfg.get("ssh", {})
-        return {d["id"]: DeviceCollector(d, ssh_cfg) for d in cfg.get("devices", [])}
+        vllm_cfg = cfg.get("vllm", {})
+        return {d["id"]: DeviceCollector(d, ssh_cfg, vllm_cfg)
+                for d in cfg.get("devices", [])}
 
     @staticmethod
     def _init_state(cfg) -> dict:
@@ -43,7 +54,9 @@ class Runtime:
             "devices": {
                 d["id"]: {"id": d["id"], "name": d["name"], "role": d["role"],
                           "alias": d.get("alias", ""), "mgmt_ip": d.get("mgmt_ip", ""),
-                          "online": False, "power_auth": False, "data": None, "error": None}
+                          # power_auth=None 表示「尚未探测」——探测已挪到后台线程，
+                          # 初值不能用 False，否则启动瞬间会误报「电源未授权」。
+                          "online": False, "power_auth": None, "data": None, "error": None}
                 for d in cfg.get("devices", [])
             },
             "vllm": {"reachable": False, "error": "尚未采集"},
@@ -64,10 +77,27 @@ class Runtime:
 
     @property
     def interval(self) -> int:
-        return int(self.cfg.get("collect_interval", 5))
+        """采集间隔（秒，至少 1）。
+
+        用 round 而不是 int：`collect_interval: 2.5` 被 `int()` 截成 2 属静默
+        丢精度。配置被手改成非数字时回退默认值——绝不能让后台采集循环因为
+        一次属性解析失败而退出（那样面板会永久停在旧数据）。
+        """
+        try:
+            # floor(x+0.5) 而非 round()：round 是银行家舍入（round(2.5)==2），
+            # 把 2.5s 配成 2s 与直觉相反；这里一律四舍五入。
+            return max(1, int(math.floor(float(self.cfg.get("collect_interval", 5)) + 0.5)))
+        except (TypeError, ValueError):
+            return 5
 
     def reload(self, new_cfg: dict) -> None:
-        """热应用新配置：重建 state/collectors，generation+1。"""
+        """热应用新配置：重建 state/collectors，generation+1。
+
+        刻意**保留** `self.tasks` 与 `self.persist` 连接：热应用不该让正在跑/
+        刚失败的任务记录凭空消失，也不该在每次保存时泄漏一个 SQLite 连接。
+        旧实现是 `set_runtime(Runtime(new_cfg))`，两者都会发生（见 app.py 的
+        api_config_save 注释），现已改为调用本方法。
+        """
         # 关闭旧 FanBoard 上报连接，随新 config 重建
         try:
             if getattr(self, "fanboard", None) is not None:
@@ -79,10 +109,20 @@ class Runtime:
         self.cfg = new_cfg
         self.state = new_state
         self.collectors = new_collectors
-        self.store = MetricsStore(int(new_cfg.get("history_points", 600)))
-        # 持久化存储：沿指向原文件（不改路径），仅刷新保留天数
-        self.persist.retention_days = int(
-            new_cfg.get("storage", {}).get("retention_days", 0) or 0)
+        self.store = MetricsStore(self._history_points(new_cfg))
+        # 持久化存储：路径不变则沿用原连接（只刷新保留天数）；变了才换连接
+        storage = new_cfg.get("storage") or {}
+        retention = int(storage.get("retention_days", 0) or 0)
+        new_db_path = storage.get("db_path", "data/metrics.db")
+        if str(getattr(self.persist, "db_path", "")) != str(new_db_path):
+            old_persist = self.persist
+            self.persist = SQLiteStore(new_db_path, retention_days=retention)
+            try:
+                old_persist.close()
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            self.persist.retention_days = retention
         self.last_power_check = 0.0
         self.fanboard = FanboardReporter(new_cfg, self.state)
         self.generation += 1

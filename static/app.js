@@ -11,7 +11,13 @@
  */
 "use strict";
 
-const POLL = Math.max(3, (window.__collectInterval || 5));
+// 轮询间隔必须**惰性**求值：init() 拿到 /api/config 之后才给
+// window.__collectInterval 赋值，在模块顶层直接算会永远读到 undefined，
+// 于是无论 collect_interval 配成多少都按 5s 轮询（改配置不生效）。
+function pollIntervalMs() {
+  const iv = Number(window.__collectInterval);
+  return Math.max(3, Number.isFinite(iv) && iv > 0 ? iv : 5) * 1000;
+}
 const SPARK_WINDOW = 900;          // sparkline 时间窗（秒）
 let deviceOrder = [];
 let devById = {};                  // id -> overview 的 device 对象
@@ -122,29 +128,38 @@ function statGrid(items, cls) {
   });
   return g;
 }
+/* 已展开的折叠列表（key → true）。详情区每轮轮询都会整体重建 DOM，
+   若不记住展开状态，用户一点「展开其余 N 项」就会在下一个周期被打回折叠，
+   长列表实际无法阅读。 */
+const expandedLists = {};
+
 /* 可折叠明细：默认只显示前 N 条，剩余收起。用于显存 Top 进程与网卡列表，
    这两处是详情页拔高的主因（实测 GPU 卡片 430px、Network 480px）。
-   single 为 true 时用单列布局——窄列里两列排布会把长键截成 "e…"。 */
-function collapsibleList(rows, labelText, initial, single) {
+   single 为 true 时用单列布局——窄列里两列排布会把长键截成 "e…"。
+   key 用于跨重建保留展开状态（同一设备同一列表用同一个 key）。 */
+function collapsibleList(rows, labelText, initial, single, key) {
   const cls = single ? "kv-list" : "kv-list is-2col";
   const box = el("div", "kv-list");
   box.appendChild(el("div", "panel-sub", labelText));
   const more = el("div", cls);
+  let expanded = !!(key && expandedLists[key]);
   // children 与 rows 一一对应（labelText 在 box 上，不在 more 里），故按下标折叠
   rows.forEach((r, i) => {
-    if (i >= initial) r.classList.add("is-collapsed");
+    if (!expanded && i >= initial) r.classList.add("is-collapsed");
     more.appendChild(r);
   });
   box.appendChild(more);
   const extra = Math.max(0, rows.length - initial);
   if (extra === 0) return box;
-  const toggle = el("button", "btn link-like", "展开其余 " + extra + " 项");
+  const toggle = el("button", "btn link-like",
+    expanded ? "收起" : "展开其余 " + extra + " 项");
   toggle.addEventListener("click", () => {
-    const expanded = !Array.from(more.children).some((n) =>
+    const nowExpanded = !Array.from(more.children).some((n) =>
       n.classList.contains("is-collapsed"));
     Array.from(more.children).forEach((n, i) =>
-      n.classList.toggle("is-collapsed", expanded && i >= initial));
-    toggle.textContent = expanded ? "展开其余 " + extra + " 项" : "收起";
+      n.classList.toggle("is-collapsed", nowExpanded && i >= initial));
+    toggle.textContent = nowExpanded ? "展开其余 " + extra + " 项" : "收起";
+    if (key) expandedLists[key] = nowExpanded;
   });
   box.appendChild(toggle);
   return box;
@@ -251,9 +266,32 @@ function chartEnabled(id) {
 }
 
 /* ---------- 概览卡片 ---------- */
+// 离线文案按错误类别区分：单轮超时只是「这一轮没在预算里跑完」，mDNS/链路
+// 抖一下就会自己恢复，不该和密码错误、连不上一样报「无法连接」并整卡变红。
+const OFFLINE_PREFIX = {
+  auth: "⚠ SSH 认证失败：",
+  connect: "⚠ 无法连接：",
+  env: "⚠ SSH 环境异常：",
+  config: "⚠ 设备配置错误：",
+  internal: "⚠ 采集异常：",
+};
+
+function isTransientTimeout(st) {
+  return !!st && st.errorKind === "timeout" && (st.failCount || 0) < 2;
+}
+function offlineText(st, err) {
+  if (isTransientTimeout(st)) {
+    return "⏱ 本轮采集超时，正在重试：" + (err || st.error || "");
+  }
+  const kind = (st && st.errorKind) || "";
+  const prefix = OFFLINE_PREFIX[kind] || "⚠ 无法连接：";
+  return prefix + (err || (st && st.error) || "SSH 不可达");
+}
+
 function overviewCard(d) {
   const st = d.status || {};
-  const card = el("div", "overview-card" + (d.online ? "" : " is-offline")
+  const soft = !d.online && isTransientTimeout(st);
+  const card = el("div", "overview-card" + (d.online ? "" : (soft ? " is-slow" : " is-offline"))
     + (d.id === selectedId ? " is-active" : ""));
   card.dataset.health = st.health || (d.online ? "ok" : "offline");
   card.addEventListener("click", () => { selectedId = d.id; renderAll(); });
@@ -269,12 +307,14 @@ function overviewCard(d) {
   chips.style.gap = "6px";
   chips.appendChild(chip(d.role === "head" ? "head" : (d.role || "worker"),
     d.role === "head" ? "is-accent" : ""));
-  chips.appendChild(chip(healthText(st.health), healthVariant(st.health)));
+  chips.appendChild(chip(soft ? "采集超时" : healthText(st.health),
+    soft ? "" : healthVariant(st.health)));
   head.appendChild(chips);
   card.appendChild(head);
 
   if (!d.online) {
-    card.appendChild(el("div", "ov-host", "⚠ 无法连接：" + (d.error || "SSH 不可达")));
+    card.appendChild(el("div", "ov-host" + (soft ? " is-slow" : ""),
+      offlineText(st, d.error)));
     return card;
   }
 
@@ -360,7 +400,8 @@ function gpuPanel(d) {
   if (procs.length) {
     const rows = procs.map((x) => kvRow("#" + x.pid + " " + (x.name || "unknown"),
       fmtMB(x.vramMB)));
-    p.body.appendChild(collapsibleList(rows, "显存占用 Top " + procs.length, 3));
+    p.body.appendChild(collapsibleList(rows, "显存占用 Top " + procs.length, 3,
+      false, "procs:" + d.id));
   }
   if (chartEnabled("gpu")) p.body.appendChild(sparkSlot(d.id, "gpu_util"));
   if (chartEnabled("gpupower")) p.body.appendChild(sparkSlot(d.id, "gpu_power"));
@@ -468,7 +509,7 @@ function networkPanel(d) {
     // 用单列（no2col）：网卡名 + 速率在窄列里两列排布会被截成 "e…"，不可读。
     const rows = ifaces.map((i) => kvRow(i.name + (i.ip ? " · " + i.ip : ""),
       "↓ " + fmtRate(i.rxSpeed) + "  ↑ " + fmtRate(i.txSpeed)));
-    p.body.appendChild(collapsibleList(rows, "接口明细", 4, true));
+    p.body.appendChild(collapsibleList(rows, "接口明细", 4, true, "ifaces:" + d.id));
   } else {
     p.body.appendChild(el("div", "panel-sub", "无物理接口数据"));
   }
@@ -523,8 +564,12 @@ function renderDetail(devices) {
   }
   $("detail-title").textContent = (d.name || d.id) + (d.role === "head" ? "（head/API）" : "（worker）");
   if (!d.online) {
-    chips.textContent = "⚠ 设备离线：" + (d.error || "SSH 不可达");
-    grid.appendChild(el("div", "panel-sub", "离线设备无详情数据"));
+    const st0 = d.status || {};
+    chips.textContent = isTransientTimeout(st0)
+      ? offlineText(st0, d.error)
+      : "⚠ 设备离线：" + (d.error || "SSH 不可达");
+    grid.appendChild(el("div", "panel-sub",
+      isTransientTimeout(st0) ? "本轮未拿到数据，下一轮自动重试" : "离线设备无详情数据"));
     return;
   }
   const st = d.status || {};
@@ -860,11 +905,14 @@ function renderPowerControl(devices) {
   box.textContent = "";
   deviceOrder.forEach((id) => {
     const d = devices[id];
-    const row = el("div", "pc-device" + (d.power_auth ? "" : " is-noauth"));
+    // power_auth: true / false / null（后台探测尚未回结果）。只有明确的 false
+    // 才算「未授权」——探测已改成异步，初值是 null，别再把它当成未授权。
+    const auth = d.power_auth;
+    const row = el("div", "pc-device" + (auth === false ? " is-noauth" : ""));
     const name = el("span", "pc-device-name", d.name + (d.role === "head" ? " (head/API)" : " (worker)"));
     name.appendChild(badge(d.online ? "在线" : "离线", d.online ? "ok" : "off"));
     // 未授权必须看得见：否则用户会以为按钮能用，点了才发现不行
-    if (!d.power_auth) {
+    if (auth === false) {
       const b = badge("电源未授权", "warn");
       b.title = "该设备未配置电源免密 sudo，重启/关机不可用";
       name.appendChild(b);
@@ -874,15 +922,13 @@ function renderPowerControl(devices) {
     const btns = el("div", "actions pc-btns");
     // 未授权时不禁用按钮，而是允许点击后给出明确原因与修复命令。
     // 之前直接 disabled 会让人以为「按钮坏了」，且看不到为什么。
-    const authTip = d.power_auth
-      ? ""
-      : "点击查看原因：该设备未配置电源免密 sudo";
+    const authTip = "点击查看原因：该设备未配置电源免密 sudo";
 
     const mkPowerBtn = (cls, text, action, confirmTitle, confirmText, okMsg) => {
       const b = el("button", "btn " + cls, text);
-      b.title = d.power_auth ? ("执行 " + confirmTitle + "：" + d.name) : authTip;
+      b.title = auth === false ? authTip : ("执行 " + confirmTitle + "：" + d.name);
       b.addEventListener("click", () => {
-        if (!d.power_auth) {
+        if (auth === false) {
           showModal("无法执行：" + d.name + " 未授权",
             "设备 " + d.name + " 尚未配置电源免密 sudo，因此无法远程" + action + "。\n\n"
             + "在本机执行下面这条命令，把 setup-dgx-power.sh 通过 SSH 管道送过去安装"
@@ -1205,12 +1251,23 @@ async function init() {
   }
   bindActions();
   refreshVllmServices();
-  poll();
-  setInterval(poll, POLL * 1000);
+  pollLoop();
   // 从后台标签页切回来时立刻补一次刷新（poll 在隐藏期间是空转的），
   // 否则用户会看到最长一个轮询周期的旧数据。
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) poll();
   });
+}
+
+/* 自调度轮询：每轮结束后按「当前」配置的间隔再排下一次。
+   用 setTimeout 而不是 setInterval：既能在 config 热更新后生效，也不会在
+   某一轮变慢时把请求堆起来。 */
+async function pollLoop() {
+  try {
+    await poll();
+  } catch (e) {
+    /* poll 内部已逐个接口兜底；这里防止单次异常终止整条轮询链 */
+  }
+  setTimeout(pollLoop, pollIntervalMs());
 }
 init();

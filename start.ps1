@@ -328,13 +328,13 @@ switch ($Action) {
     'start-bg' { if (-not (Start-Background)) { $script:exitCode = 1 } }
     'start-fg' { Start-Foreground }
     'restart'  { if (-not (Restart-Service)) { $script:exitCode = 1 } }
-    'stop'     { Stop-Service }
-    # status 退出码约定：0=本服务在运行；3=未运行。
-    # 「端口被别的程序占用」不算本服务在运行，所以也归 3——
-    # 否则调用方会以为一切正常，而实际上面板根本没起来。
+    'stop'     { if (-not (Stop-Service)) { $script:exitCode = 1 } }
+    # status 退出码约定：0=在运行；3=未运行。
+    # 判定必须与菜单一致（Test-Running = PID 存活 **或** 端口被占用）：
+    # 只用 Test-PidAlive 会把「PID 文件丢了但服务还在跑」误判成未运行。
     'status'   {
         Show-Status
-        if (Test-PidAlive) { $script:exitCode = 0 } else { $script:exitCode = 3 }
+        if (Test-Running) { $script:exitCode = 0 } else { $script:exitCode = 3 }
     }
     default    { Show-Menu }
 }

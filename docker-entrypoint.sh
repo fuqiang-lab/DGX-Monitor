@@ -25,17 +25,40 @@ chmod 644 /root/.ssh/known_hosts 2>/dev/null || true
 python - <<'PY'
 import os
 import pathlib
+import re
 
 cfg_p = pathlib.Path('/root/.ssh/config')
 lines = cfg_p.read_text(encoding='utf-8').splitlines() if cfg_p.exists() else []
 
-# 去掉指向 Windows 的 Include 行（容器内不可访问），并重写 Windows 主目录路径
+# Windows 用户主目录 → 容器内路径。
+# ⚠️ 不能写死 C:\Users\fuqia：换一台机器（用户名不同）Include / IdentityFile
+# 就全部指向不存在的路径，症状是「容器里所有设备 Host key / key 加载失败」。
+# 这里按 `X:\Users\<任意用户名>\...` 泛化匹配，并顺手把反斜杠归一化。
+# 注意 NVIDIA Sync 的 key 路径含空格（"NVIDIA Corporation"），必须先单独匹配。
+_RE_NVSYNC_KEY = re.compile(
+    r'[A-Za-z]:[\\/]Users[\\/][^\\/\s"\']+[\\/]AppData[\\/]Local[\\/]'
+    r'NVIDIA Corporation[\\/]Sync[\\/]config[\\/]nvsync\.key', re.I)
+_RE_WIN_SSH = re.compile(
+    r'[A-Za-z]:[\\/]Users[\\/][^\\/\s"\']+[\\/]\.ssh((?:[\\/][^\s"\']*)?)', re.I)
+
+
+def _to_container_path(text: str) -> str:
+    text = _RE_NVSYNC_KEY.sub('/root/.ssh/nvsync.key', text)
+
+    def repl(m):
+        rest = (m.group(1) or '').replace('\\', '/')
+        # C:\Users\<u>\.ssh\id_x → /root/.ssh/id_x
+        return '/root/.ssh' + rest
+
+    return _RE_WIN_SSH.sub(repl, text)
+
+
+# 去掉指向 Windows 的 Include 行（容器内不可访问），并重写主目录路径
 clean = []
 for l in lines:
     if l.strip().startswith('Include'):
         continue
-    clean.append(l.replace(r'C:\Users\fuqia\.ssh', '/root/.ssh')
-                  .replace('C:/Users/fuqia/.ssh', '/root/.ssh'))
+    clean.append(_to_container_path(l))
 lines = clean
 
 # 幂等标记：容器 restart 会重跑本脚本，必须先把上一轮追加的段落切掉，
@@ -53,11 +76,7 @@ managed = [MARKER, 'Host *', '    StrictHostKeyChecking accept-new',
 
 nvsync = pathlib.Path('/nvsync/ssh_config')
 if nvsync.exists():
-    extra = nvsync.read_text(encoding='utf-8')
-    extra = extra.replace(r'C:\Users\fuqia\AppData\Local\NVIDIA Corporation\Sync\config\nvsync.key',
-                          '/root/.ssh/nvsync.key')
-    extra = extra.replace('C:/Users/fuqia/AppData/Local/NVIDIA Corporation/Sync/config/nvsync.key',
-                          '/root/.ssh/nvsync.key')
+    extra = _to_container_path(nvsync.read_text(encoding='utf-8'))
     extra_lines = [l for l in extra.splitlines() if l.strip()
                    and not l.strip().startswith('Include')]
     managed += [''] + extra_lines

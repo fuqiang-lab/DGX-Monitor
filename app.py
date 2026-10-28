@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import secrets
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -33,14 +35,87 @@ from dgx_monitor import vllm as vllm_mod
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = BASE_DIR / "config.json"
 
+# 统一日志通道：以前全仓没有 logging，采集/控制故障只有 `except: pass`，
+# 只能靠面板表现猜原因。现在关键失败至少留一条 warn/exception。
+log = logging.getLogger("dgx_monitor")
+
+# 采集循环每 5s 一轮，同一条警告（如 database is locked）不能每轮刷一遍，
+# 否则日志会被淹没、也拖慢写盘。同类告警 5 分钟内只记一次。
+_log_times: dict[str, float] = {}
+
+
+def _warn_throttled(key: str, msg: str, exc: BaseException | None = None) -> None:
+    now = time.time()
+    if now - _log_times.get(key, 0.0) < 300:
+        return
+    _log_times[key] = now
+    if exc is not None:
+        log.warning("%s: %s", msg, exc)
+    else:
+        log.warning(msg)
+
 # 后台采集需访问 runtime，故定义模块级函数由 create_app 的 tick 调用
 _lock = threading.Lock()
+
+#: 进程页「每台设备同时在飞」的查询集合（见 api_processes）。
+#: 进程页每 5s 轮询一次，若不设防，快速切换/多标签会让同一台设备叠加多条
+#: ssh，把远端 sshd 会话数和本机子进程数一起推高。
+_procs_inflight: set[str] = set()
+
+#: 电源授权探测的后台线程状态（running=是否有一次探测仍在飞，started=起跑时刻）。
+#: `_tick` 只负责「到点触发」，绝不同步等结果——见 _refresh_power_auth 的注释。
+_power_probe = {"running": False, "started": 0.0}
+_power_probe_lock = threading.Lock()
+#: 后台探测卡死多久后允许重新起跑（秒）。防止某次 ssh 永不返回把开关永久锁死。
+_POWER_PROBE_STALE = 120.0
+#: 连续多少轮采集失败才把设备判成「真的离线」（单轮超时只显示重试中）。
+OFFLINE_AFTER_FAILURES = 2
+
+#: 进程页单次 SSH 的超时（秒）。刻意远小于 ssh.command_timeout（默认 90s）：
+#: 进程列表只是辅助视图，不该占着 SSH 通道把采集循环饿死。
+_PROCS_TIMEOUT = 8
 
 
 def load_config(path: str | None = None) -> dict:
     cfg_path = Path(path or os.environ.get("DGX_MONITOR_CONFIG", DEFAULT_CONFIG))
     with open(cfg_path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def resolve_config_path(path: str | None = None) -> Path:
+    """解析配置文件路径（与 load_config 完全一致），供启动与保存共用。
+
+    以前保存时用的是 `rt.cfg_path`，而 `create_app(None)` 拿到的是 None，
+    于是 `DGX_MONITOR_CONFIG` 指定了别的文件也会**写回项目根 config.json**，
+    表现为「保存成功但重启后不生效」。这里统一解析一次。
+    """
+    if path:
+        return Path(path).expanduser()
+    return Path(os.environ.get("DGX_MONITOR_CONFIG", DEFAULT_CONFIG)).expanduser()
+
+
+def _write_config_atomic(path: Path, cfg: dict) -> None:
+    """原子写配置：同目录临时文件 + os.replace。
+
+    直接 open(..., "w") 会先截断目标文件，中途异常/断电就留下半截 JSON，
+    下次启动 load_config 直接抛异常且没有备份可回滚。os.replace 在同一文件
+    系统内是原子操作，要么旧内容、要么新内容。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
 
 
 def _auth_token(cfg: dict | None) -> str:
@@ -50,9 +125,11 @@ def _auth_token(cfg: dict | None) -> str:
 
 # 仪表盘可显示图表清单（与 static/charts.js 顺序一致）。设置页可勾选子集，
 # 未配置（旧配置）时默认全部显示。
+# 注意：这里只列**真有消费点**的 id（app.js 的 chartEnabled(...)）。历史上
+# netall/req/tokrate 只剩设置页复选框、没有对应 sparkline，勾了也没效果，
+# 已移除；vLLM 请求数/Token 速率改由 dashboard.vllm_metrics 控制。
 DEFAULT_CHARTS = [
-    "cpu", "gpu", "mem", "disk", "gpupower",
-    "net", "netall", "req", "tokrate", "temp",
+    "cpu", "gpu", "mem", "disk", "gpupower", "net", "temp",
 ]
 
 # vLLM 卡片可显示参数清单（与 static/charts.js 的 VLLM_METRICS 顺序一致，
@@ -175,14 +252,26 @@ def _device_metrics(data: dict) -> dict[str, float | None]:
     return metrics
 
 
-def _device_status(dev_cfg: dict, data: dict | None) -> dict:
+def _device_status(dev_cfg: dict, data: dict | None, error: str | None = None,
+                   error_kind: str = "", fail_count: int = 0) -> dict:
     """sparkDash 风格的设备状态结构（Overview 卡片与设备详情共用）。
 
     只保留前端渲染需要的摘要字段，避免把整份采集结果塞进卡片；
     health 档位（ok/warn/critical/offline）由服务端一次算好，前端直接取用。
     """
     if not data or not data.get("online"):
-        return {"online": False, "health": "offline", "error": (data or {}).get("error")}
+        offline = {"online": False, "health": "offline",
+                   "error": error if error is not None else (data or {}).get("error")}
+        # 把「为什么不可用」分类透出：单轮超时（timeout）只是本轮没在预算内
+        # 返回，连续 2 轮才按真的离线处理。前端据此显示「重试中」而不是红色
+        # 「无法连接」——历史问题就是把两者混为一谈。
+        if error_kind:
+            offline["errorKind"] = error_kind
+        offline["failCount"] = int(fail_count or 0)
+        offline["state"] = ("timeout"
+                            if error_kind == "timeout" and fail_count < OFFLINE_AFTER_FAILURES
+                            else "offline")
+        return offline
 
     gpu = data.get("gpu") or {}
     cpu = data.get("cpu") or {}
@@ -289,15 +378,19 @@ def _vllm_metrics(cfg: dict) -> list[str]:
 
 def _public_config(cfg: dict) -> dict:
     """配置脱敏视图（白名单）：仅返回页面所需字段，敏感字段一律不带。"""
-    device_keys = ("id", "name", "role", "host", "port", "user", "alias", "mgmt_ip")
+    device_keys = ("id", "name", "role", "host", "port", "user", "alias", "mgmt_ip",
+                   "kind")
     devices = []
     for d in cfg.get("devices", []):
         dd = {k: d.get(k) for k in device_keys}
         dd["_has_password"] = bool(d.get("password"))
         dd["_has_key_file"] = bool(d.get("key_file"))
         devices.append(dd)
+    # 注意：vllm 只返回**非敏感**字段。engine/image/start_timeout 由后端运维
+    # 手工配置（设置页无对应输入框），但必须一起返回，否则 GET→PUT 往返会丢。
     vllm_keys = ("api_base", "model", "service", "head_device", "container_name",
-                 "default_service", "services", "unit_pattern")
+                 "default_service", "services", "unit_pattern",
+                 "engine", "image", "start_timeout")
     vllm = cfg.get("vllm") or {}
     vllm_view = {k: vllm.get(k) for k in vllm_keys}
     # 服务表脱敏：仅返回公开展示字段（无敏感项，但统一保留 id/label 等）
@@ -327,6 +420,44 @@ def _public_config(cfg: dict) -> dict:
         "vllm": vllm_view,
         "fanboard": {k: fanboard.get(k) for k in fanboard_keys},
     }
+
+
+def _deep_merge(base: dict, patch: dict) -> dict:
+    """把 patch 递归合并到 base 上，返回新 dict（不修改入参）。
+
+    合并规则：
+    - 两边都是 dict → 逐键递归（缺失的键保留 base 的值）
+    - 其它（list / 标量 / 类型不一致）→ 整体替换
+
+    为什么需要它：设置页只提交它渲染过的字段，而 PUT 的语义是「替换整份配置」。
+    没有合并时，凡设置页没渲染的键（vllm.engine/image/start_timeout、
+    fanboard 整段、devices[].kind ...）都会被**静默删除**。改为「提交什么改什么，
+    没提交的保持原值」后，新增配置键不会再因为前端忘了加输入框而丢数据。
+    代价：无法通过 PUT 删除某个键（清空某个字段请提交空字符串 / 空数组）。
+    """
+    out = dict(base)
+    for k, v in patch.items():
+        old = out.get(k)
+        if isinstance(v, dict) and isinstance(old, dict):
+            out[k] = _deep_merge(old, v)
+        else:
+            out[k] = v
+    return out
+
+
+def _merge_devices(old_cfg: dict, new_cfg: dict) -> None:
+    """按 id 合并设备数组：保留未提交的设备级键（kind/key_file 等）。
+
+    devices 是 list，_deep_merge 会整体替换，所以这里单独处理：用户删掉的设备
+    应当真的消失（以提交的列表为准），但**仍在列表里的设备**要继承旧字典里
+    未被提交的键。
+    """
+    old_by_id = {d.get("id"): d for d in old_cfg.get("devices", []) or []}
+    merged = []
+    for d in new_cfg.get("devices", []) or []:
+        old = old_by_id.get(d.get("id"))
+        merged.append(_deep_merge(old, d) if isinstance(old, dict) else d)
+    new_cfg["devices"] = merged
 
 
 def _strip_derived(cfg: dict) -> None:
@@ -376,10 +507,66 @@ def _keep_secrets(old_cfg: dict, new_cfg: dict) -> None:
         new_cfg["listen"] = old_cfg["listen"]
 
 
-def _collect_device(collector) -> dict:
-    """单台设备采集（供并行 executor 调用）。collect() 内部无共享可变状态，
-    异常在调用侧兜底；此处仅透传 collector 的输出。"""
-    return collector.collect()
+def _collect_device(collector, timeout: int | None = None) -> dict:
+    """单台设备采集（供并行 executor 调用）。
+
+    `collect()` 内部只读写自己的差分状态（每台设备一个实例、每轮一个线程），
+    异常在调用侧兜底；此处仅透传 collector 的输出。
+    """
+    return collector.collect(timeout=timeout)
+
+
+def _refresh_power_auth(devices_cfg: list[dict], ssh_cfg: dict, rt=None) -> None:
+    """在后台刷新各设备的「电源免密授权」标记（不阻塞采集）。
+
+    为什么必须挪到后台：`check_power_auth` 是每台一条 SSH（`sudo -n -l`），
+    放在 `_tick` 里就是**串行**执行，一旦链路抖动，3 台 × 20s 超时会把整轮
+    采集卡住 60~70 秒（历史库实测 61.7 / 70.1s 的空档，同期页面完全不动）。
+    而它只决定电源按钮要不要置灰，完全不需要跟采集同步。
+
+    `rt` 是发起这次探测的 Runtime：进程被换成新 Runtime（测试里的
+    `set_runtime`、异常重建）后直接放弃，绝不把结果写到别人的 state 上。
+    """
+    try:
+        for dev_cfg in devices_cfg:
+            try:
+                ok = check_power_auth(dev_cfg, ssh_cfg)
+            except Exception:  # noqa: BLE001 - 单台探测失败按未授权处理
+                ok = False
+            cur = get_runtime()
+            if rt is not None and cur is not rt:
+                return
+            if cur is None:
+                return
+            with _lock:
+                entry = cur.state["devices"].get(dev_cfg.get("id"))
+                if entry is not None:
+                    entry["power_auth"] = ok
+    finally:
+        with _power_probe_lock:
+            _power_probe["running"] = False
+
+
+def _submit_collect(collector, deadline: float) -> dict:
+    """把本轮剩余时间折算成命令超时后采集单台设备。
+
+    为什么需要它：_tick 只用 fut.result(timeout=...) 放弃**等待**，底层的
+    ssh 进程并不会因此停下——它仍按自己的 command_timeout（默认 90s）继续跑。
+    一旦某台设备的 ssh 卡住，卡着的 worker 线程 + 子进程就会在下一轮继续
+    叠加，最终拖垮所有设备（实测线程 11→28、远端堆积 17 个已认证但命令
+    未执行的 sshd 会话）。传入剩余时间后，超时即触发 ssh._exec_system 的
+    回收路径，卡住的进程在本轮内就被清掉。
+    """
+    remain = deadline - time.time()
+    if remain <= 0:
+        return {"online": False, "error": "采集超时（>本轮预算，已取消）",
+                "error_kind": "timeout"}
+    # 留 1.5s 余量：让命令先自己超时、走 ssh 的回收路径并返回，
+    # 而不是与 fut.result 的 deadline 撞在同一刻（那样 worker 仍会
+    # 带着未回收的子进程继续跑）。下限 3s 避免极端情况下立即超时。
+    # 用参数传入而不是临时改 collector.timeout：上一轮卡住的 worker 可能
+    # 还在跑，共享字段被两个线程同时改写会互相覆盖。
+    return _collect_device(collector, timeout=max(3, int(remain - 1.5)))
 
 
 def _tick() -> None:
@@ -407,30 +594,36 @@ def _tick() -> None:
                               thread_name_prefix="collect")
     try:
         futures: list[tuple[str, object]] = []
+        # 整轮预算：至少给 2 个采集周期，避免把「本来就慢但健康」的设备误判为
+        # 超时（真机实测 head 机单轮 3~4s，与默认 5s 间隔同量级）。上限 30s，
+        # 保证即使 interval 很大时也不会一轮卡死太久。用统一 deadline 而非各自
+        # 计时，避免 N 台串行等待把总时长放大成 N×budget。
+        #
+        # deadline 必须在**提交任务前**算好：每台设备的 ssh 命令超时由它推导
+        # （见 _collect_with_budget），这样卡住的命令会在本轮内自我回收，
+        # 而不是留到 command_timeout 才结束。
+        budget = min(30.0, max(10.0, float(interval) * 2))
+        deadline = time.time() + budget
         for dev_cfg in devices_cfg:
             did = dev_cfg["id"]
             collector = rt.collectors.get(did)
             if collector is None:
                 continue
-            futures.append((did, pool.submit(_collect_device, collector)))
-        # 整轮预算：至少给 2 个采集周期，避免把「本来就慢但健康」的设备误判为
-# 超时（真机实测 head 机单轮 3~4s，与默认 5s 间隔同量级）。上限 30s，
-# 保证即使 interval 很大时也不会一轮卡死太久。用统一 deadline 而非各自
-# 计时，避免 N 台串行等待把总时长放大成 N×budget。
-        budget = min(30.0, max(10.0, float(interval) * 2))
-        deadline = time.time() + budget
+            futures.append((did, pool.submit(_submit_collect, collector, deadline)))
         for did, fut in futures:
             remain = deadline - time.time()
             try:
                 data = fut.result(timeout=max(0.01, remain))
             except FuturesTimeout:
                 data = {"online": False,
-                        "error": f"采集超时（>{budget:.0f}s 未返回）"}
+                        "error": f"采集超时（>{budget:.0f}s 未返回）",
+                        "error_kind": "timeout"}
             except Exception as exc:  # noqa: BLE001 - 单台采集异常兜底
-                data = {"online": False, "error": f"采集异常: {exc}"}
+                data = {"online": False, "error": f"采集异常: {exc}",
+                        "error_kind": "internal"}
             results.append((did, data))
     except Exception:  # noqa: BLE001 - 并行框架异常不退出
-        pass
+        log.exception("采集并行框架异常（本轮剩余设备跳过）")
     finally:
         # 不 wait：卡住的 worker 留给它自己超时，不能阻塞下一轮 tick。
         # cancel_futures 取消尚未开始的任务，避免排队任务越积越多。
@@ -439,18 +632,27 @@ def _tick() -> None:
     dev_by_id = {d.get("id"): d for d in devices_cfg}
     for did, data in results:
         online = bool(data.get("online"))
+        kind = "" if online else str(data.get("error_kind") or "ssh")
         with _lock:
-            state["devices"][did]["online"] = online
-            state["devices"][did]["data"] = data
-            if did not in state["devices"]:
-                state["devices"][did] = {
-                    "id": did, "name": did,
-                    "role": "", "online": online,
-                    "power_auth": False, "data": data, "error": None}
-            state["devices"][did]["error"] = data.get("error") if not online else None
+            # 先建条目再写字段：热重载（Runtime.reload 会重建 state）或设备集合
+            # 变动后，这里可能还没有该设备，直接下标赋值会抛 KeyError，导致
+            # 其后的所有设备结果都不再写入 state（表现为一批设备永远不刷新）。
+            entry = state["devices"].setdefault(did, {
+                "id": did, "name": did,
+                "role": "", "online": False,
+                "power_auth": None, "data": None, "error": None})
+            # 连续失败计数：单轮超时不足以断定「设备挂了」（mDNS/链路抖动 8s
+            # 就恢复的情况很常见），前端据此先给黄条「重试中」，连续 2 轮才判红。
+            entry["fail_count"] = 0 if online else int(entry.get("fail_count") or 0) + 1
+            entry["error_kind"] = None if online else kind
+            entry["online"] = online
+            entry["data"] = data
+            entry["error"] = data.get("error") if not online else None
             # sparkDash 风格状态摘要（Overview 卡片与详情页共用）
-            state["devices"][did]["status"] = _device_status(
-                dev_by_id.get(did, {}), data if online else None)
+            entry["status"] = _device_status(
+                dev_by_id.get(did, {}), data if online else None,
+                error=entry["error"], error_kind=kind,
+                fail_count=entry["fail_count"])
         if not online:
             continue
         metrics = _device_metrics(data)
@@ -478,8 +680,8 @@ def _tick() -> None:
             for disk in data.get("storage") or []:
                 rows.extend(_disk_rows(did, disk))
             rt.persist.append_many(rows)
-        except Exception:  # noqa: BLE001 - 持久化失败不中断采集循环
-            pass
+        except Exception as exc:  # noqa: BLE001 - 持久化失败不中断采集循环
+            _warn_throttled("persist:append", f"持久化写入失败（{did}）", exc)
 
     # vLLM 状态。fetch_status 内部会做 HTTP（/health、/metrics、/v1/models），
     # 直连失败时还要叠加 SSH 兜底，最坏可累积到 ~25s，足以把整轮 tick 拖垮。
@@ -576,21 +778,26 @@ def _tick() -> None:
         try:
             rt.persist.append_many([(head_id, name, value)
                                     for name, value in vrows])
-        except Exception:  # noqa: BLE001 - 持久化失败不影响内存图表
-            pass
+        except Exception as exc:  # noqa: BLE001 - 持久化失败不影响内存图表
+            _warn_throttled("persist:vllm", "推理服务指标持久化失败", exc)
 
-    # 低频刷新电源权限（每 30s；首次立即检测）
+    # 低频刷新电源权限（每 30s；首次立即检测）。**必须异步**：这条探测是
+    # 每台一条 SSH（`sudo -n -l`），早先在这里串行执行，一旦链路抖动就会把
+    # 整轮采集卡住 3×20s（实测 61.7~70.9s 的面板冻住）。现在只触发后台线程，
+    # 上一轮还没跑完就跳过，不叠加、不阻塞。
     now_t = time.time()
     if now_t - rt.last_power_check >= 30:
-        rt.last_power_check = now_t
-        for dev_cfg in devices_cfg:
-            try:
-                ok = check_power_auth(dev_cfg, ssh_cfg)
-            except Exception:  # noqa: BLE001
-                ok = False
-            with _lock:
-                if dev_cfg["id"] in state["devices"]:
-                    state["devices"][dev_cfg["id"]]["power_auth"] = ok
+        with _power_probe_lock:
+            busy = _power_probe["running"] and (
+                now_t - _power_probe["started"] < _POWER_PROBE_STALE)
+            if not busy:
+                _power_probe["running"] = True
+                _power_probe["started"] = now_t
+                rt.last_power_check = now_t
+        if not busy:
+            threading.Thread(target=_refresh_power_auth,
+                             args=(devices_cfg, ssh_cfg, rt),
+                             name="power-auth", daemon=True).start()
 
     # FanBoard：按 poll_interval_s 节流「非阻塞」刷新板子实时状态缓存。
     # 板子 HTTP 响应可能慢（实测 fanboard-cdb4.local 约 3s），若同步等待会
@@ -603,8 +810,8 @@ def _tick() -> None:
             if now_t - getattr(rt, "_fanboard_last_poll", 0.0) >= poll:
                 fb.poll_fetch_nonblocking()
                 setattr(rt, "_fanboard_last_poll", now_t)
-    except Exception:  # noqa: BLE001 - 上报故障不阻塞采集
-        pass
+    except Exception as exc:  # noqa: BLE001 - 上报故障不阻塞采集
+        _warn_throttled("fanboard:poll", "FanBoard 状态拉取失败", exc)
 
 
 def _collect_loop() -> None:
@@ -621,14 +828,19 @@ def _collect_loop() -> None:
         try:
             _tick()
         except Exception:  # noqa: BLE001 - 采集循环永不退出
-            pass
+            log.exception("采集轮次异常（循环继续）")
         remain = interval - (time.time() - tick_start)
         if remain > 0:
             time.sleep(remain)
 
 
 def _validate_cfg(cfg: dict) -> str | None:
-    """校验配置，返回 None 或错误信息。"""
+    """校验配置，返回 None 或错误信息。
+
+    数值必须校验范围：`collect_interval` 一旦是 0/负数，采集循环会退化成
+    **无间隔空转**，每轮都去打一轮 SSH，把机器和远端一起拖垮；这类配置错误
+    必须在保存时就挡住，而不是等它跑起来才发现。
+    """
     if not isinstance(cfg, dict):
         return "配置必须是 JSON 对象"
     devices = cfg.get("devices")
@@ -646,13 +858,63 @@ def _validate_cfg(cfg: dict) -> str | None:
             return f"设备 {did} 需配置 host 或 alias"
     if not isinstance(cfg.get("vllm"), dict):
         return "缺少 vllm 配置"
+
+    err = _check_num(cfg, "collect_interval", lo=1, hi=3600)
+    if err:
+        return err
+    err = _check_num(cfg, "history_points", lo=10, hi=1_000_000, integer=True)
+    if err:
+        return err
+    storage = cfg.get("storage")
+    if isinstance(storage, dict):
+        err = _check_num(storage, "retention_days", lo=0, hi=36500, integer=True)
+        if err:
+            return "storage.retention_days " + err
+        db = storage.get("db_path")
+        if db is not None and (not isinstance(db, str) or not db.strip()):
+            return "storage.db_path 不能为空"
+    ssh = cfg.get("ssh")
+    if isinstance(ssh, dict):
+        for key in ("connect_timeout", "command_timeout"):
+            err = _check_num(ssh, key, lo=1, hi=3600)
+            if err:
+                return "ssh." + key + " " + err
+    vllm = cfg.get("vllm") or {}
+    err = _check_num(vllm, "start_timeout", lo=10, hi=7200)
+    if err:
+        return "vllm.start_timeout " + err
+    fb = cfg.get("fanboard")
+    if isinstance(fb, dict):
+        for key in ("timeout", "poll_interval_s"):
+            err = _check_num(fb, key, lo=1, hi=600)
+            if err:
+                return "fanboard." + key + " " + err
+    return None
+
+
+def _check_num(container: dict, key: str, lo: float, hi: float,
+               integer: bool = False) -> str | None:
+    """校验 container[key] 的数值范围；缺失视为使用默认值（不报错）。
+
+    返回错误后缀（调用方拼字段名），None 表示合法。
+    """
+    if key not in container or container[key] is None:
+        return None
+    val = container[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return "必须是数字"
+    if integer and int(val) != val:
+        return "必须是整数"
+    if val < lo or val > hi:
+        return f"必须在 {lo:g}~{hi:g} 之间（当前 {val:g}）"
     return None
 
 
 def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask:
     cfg = load_config(config_path)
     rt = Runtime(cfg)
-    rt.cfg_path = config_path
+    # 保存时沿用这里解析出的路径（DGX_MONITOR_CONFIG 也必须生效）
+    rt.cfg_path = str(resolve_config_path(config_path))
     set_runtime(rt)
     app = Flask(__name__, static_folder="static", static_url_path="")
 
@@ -706,24 +968,37 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
 
     @app.put("/api/config")
     def api_config_save():
-        new_cfg = request.get_json(silent=True) or {}
+        submitted = request.get_json(silent=True) or {}
+        if not isinstance(submitted, dict):
+            return jsonify({"error": "配置必须是 JSON 对象"}), 400
+        rt = get_runtime()
+        old_cfg = rt.cfg if rt else {}
+        # 「提交什么改什么」：未提交的键沿用旧配置，避免设置页漏渲染的字段被删
+        new_cfg = _deep_merge(old_cfg, submitted)
+        # devices 是 list（整体替换语义），但仍在列表里的设备要继承未提交的键
+        _merge_devices(old_cfg, new_cfg)
+        # 留空敏感字段回填旧值（密码/API key/auth.token/listen），避免前端覆盖丢失
+        _keep_secrets(old_cfg, new_cfg)
+        # 剥除 GET 视图回传的派生字段（_has_* 等），避免落盘
+        _strip_derived(new_cfg)
         err = _validate_cfg(new_cfg)
         if err:
             return jsonify({"error": err}), 400
-        rt = get_runtime()
-        # 留空敏感字段回填旧值（密码/API key/auth.token/listen），避免前端覆盖丢失
-        _keep_secrets(rt.cfg if rt else {}, new_cfg)
-        # 剥除 GET 视图回传的派生字段（_has_* 等），避免落盘
-        _strip_derived(new_cfg)
+        # 写盘路径与启动时解析出来的必须一致（含 DGX_MONITOR_CONFIG）
         path = rt.cfg_path if rt else None
-        # 保存到配置文件
-        cfg_path = Path(path) if path and path != "None" else DEFAULT_CONFIG
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump(new_cfg, f, ensure_ascii=False, indent=2)
-        # 热应用
+        cfg_path = Path(path) if path and str(path) not in ("None", "") else resolve_config_path()
+        try:
+            _write_config_atomic(cfg_path, new_cfg)
+        except OSError as e:
+            return jsonify({"error": f"配置写入失败: {e}"}), 500
+        # 热应用：复用同一个 Runtime（保留任务历史 / SQLite 连接 / generation）
         with _lock:
-            set_runtime(Runtime(new_cfg))
-            get_runtime().cfg_path = str(cfg_path)
+            if rt is None:
+                set_runtime(Runtime(new_cfg))
+                get_runtime().cfg_path = str(cfg_path)
+            else:
+                rt.reload(new_cfg)
+                rt.cfg_path = str(cfg_path)
         return jsonify({"ok": True, "message": "配置已保存并热应用"})
 
     @app.get("/api/overview")
@@ -956,9 +1231,14 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
                         headers={"Content-Disposition":
                                  "attachment; filename=metrics.csv"})
 
-    @app.get("/api/persist/clear")
+    @app.post("/api/persist/clear")
     def api_persist_clear():
-        """清空全部持久化历史数据（危险操作）。"""
+        """清空全部持久化历史数据（危险操作）。
+
+        必须是 POST：这是破坏性且幂等的写操作，挂在 GET 上时，无 token 模式下
+        任意网页一个 `<img src=".../api/persist/clear">` 就能清库（浏览器预取
+        同样会触发）。POST 还要过 `_reject_form_mutations` 的 JSON 守卫。
+        """
         rt = get_runtime()
         rt.persist.clear()
         return jsonify({"ok": True, "message": "持久化历史数据已清空"})
@@ -986,11 +1266,35 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
 
     @app.get("/api/processes/<device_id>")
     def api_processes(device_id: str):
+        """单台设备的全量进程列表（进程页每 5s 轮询一次）。
+
+        ⚠️ 这里是面板**唯一由前端请求直接触发 SSH** 的入口，必须做三件事：
+        1. **短超时**：不能沿用 ssh.command_timeout（默认 90s）。实测一次
+           进程页轮询若卡住会占满 90 秒，期间采集循环的 SSH 全被拖成超时，
+           整个面板显示所有设备离线——用户看到的就是「一点进程页就全红」。
+        2. **同设备去重**：同一台设备同时只允许一条在飞，避免快速刷新时
+           叠加出多条 ssh，把远端 sshd 的会话数推高。
+        3. **不阻塞采集**：即使卡住，也只影响这一个请求。
+        """
         rt = get_runtime()
         for d in rt.devices_cfg:
-            if d["id"] == device_id:
-                procs = fetch_all_processes(d, rt.ssh_cfg)
-                return jsonify({"device_id": device_id, "online": True, "procs": procs})
+            if d["id"] != device_id:
+                continue
+            # 同设备并发去重：已有请求在飞就直接返回占位，避免叠加 SSH
+            with _lock:
+                if device_id in _procs_inflight:
+                    return jsonify({"device_id": device_id, "online": True,
+                                    "procs": [], "busy": True,
+                                    "note": "上一轮进程查询尚未返回"})
+                _procs_inflight.add(device_id)
+            try:
+                # 进程列表是"看一眼"的辅助数据，给 8s 足够；超时返回空并由
+                # 前端提示，而不是让一条 ssh 占满 90s 拖垮整轮采集。
+                procs = fetch_all_processes(d, rt.ssh_cfg, timeout=_PROCS_TIMEOUT)
+            finally:
+                with _lock:
+                    _procs_inflight.discard(device_id)
+            return jsonify({"device_id": device_id, "online": True, "procs": procs})
         return jsonify({"error": f"未找到设备: {device_id}"}), 404
 
     @app.post("/api/stats/reset")
@@ -1072,6 +1376,13 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=None, help="监听端口（覆盖 config）")
     parser.add_argument("--config", default=None, help="配置文件路径（默认 ./config.json）")
     args = parser.parse_args()
+
+    # 日志默认打到 stderr（启动器的 nohup/重定向已把 stderr 收进日志文件）。
+    # 级别可用 DGX_MONITOR_LOG_LEVEL 覆盖（调试时设 DEBUG 看采集细节）。
+    logging.basicConfig(
+        level=os.environ.get("DGX_MONITOR_LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    )
 
     cfg = load_config(args.config)
     host = args.host or cfg["listen"].get("host", "127.0.0.1")

@@ -56,7 +56,16 @@ class TaskManager:
         with self._lock:
             self._tasks.append(task)
             if len(self._tasks) > self._max:
-                self._tasks = self._tasks[-self._max:]
+                # 从最早的开始淘汰，但**只淘汰已结束的**：running 任务被挤掉后，
+                # 前端轮询就永远等不到最终状态（表现为「任务一直进行中」）。
+                excess = len(self._tasks) - self._max
+                kept = []
+                for t in self._tasks:
+                    if excess > 0 and t["status"] != "running":
+                        excess -= 1
+                        continue
+                    kept.append(t)
+                self._tasks = kept
 
         def _run():
             try:
@@ -97,12 +106,19 @@ def check_systemctl_auth(head_cfg: dict, ssh_cfg: dict, units: list[str]) -> dic
     if not units:
         return unknown
     try:
-        res = _ssh(head_cfg, ssh_cfg, "sudo -n -l 2>&1", timeout=25)
+        # 10s（原 25s）：预检拿不到结果只会退回 systemd 直控，不值得占着
+        # SSH 通道等 25s——服务控制页与采集共用同一条链路。
+        res = _ssh(head_cfg, ssh_cfg, "sudo -n -l 2>&1", timeout=10)
     except Exception:  # noqa: BLE001 - 预检失败按「未知」处理
         return unknown
     text = res.text or ""
     if not res.ok or not text.strip() or "not allowed" in text.lower():
         return unknown
+    # 宽泛授权 `(ALL) NOPASSWD: ALL` 涵盖一切命令，**不能**只按 unit 名匹配
+    # （否则与 power_auth_from_sudoers 口径不一致：电源按钮可用、服务控制却
+    # 报未授权）。命中时所有 unit 一并放行。
+    if re.search(r"NOPASSWD\s*:\s*ALL\b", text):
+        return {u: True for u in units}
     out: dict = {}
     for u in units:
         # sudoers 行形如：... NOPASSWD: /usr/bin/systemctl start dsv41.service, ...
@@ -195,11 +211,15 @@ def check_power_auth(host_cfg: dict, ssh_cfg: dict) -> bool:
 
     用 `sudo -n -l` 全量输出在本地判断，不再用 `grep 'systemctl ...'` 过滤：
     远端 grep 会把 `(ALL) NOPASSWD: ALL` 这类宽泛授权直接滤掉，导致误报未授权。
+
+    超时刻意只有 5s（原为 20s）：这条命令正常 <0.5s，纯粹是「顺手探一下」
+    的辅助信息。旧值 20s × 3 台串行曾把整轮采集拖到 60~70s（历史库实测
+    61.7 / 70.1s 空档），而它只是决定电源按钮是否置灰。
     """
     try:
         res = ssh.run(
             host_cfg, "sudo -n -l 2>&1",
-            timeout=20, connect_timeout=int(ssh_cfg.get("connect_timeout", 8)),
+            timeout=5, connect_timeout=int(ssh_cfg.get("connect_timeout", 8)),
             batch_mode=bool(ssh_cfg.get("batch_mode", True)),
         )
     except Exception:  # noqa: BLE001 - 探测失败按未授权处理（与旧行为一致）
@@ -347,15 +367,25 @@ def vllm_switch(cfg: dict, devices: list[dict], ssh_cfg: dict,
 
     def _run() -> str:
         logs: list[str] = []
-        # 1) 停其它服务（stop 秒级返回，顺序逐个执行，失败继续以尽力保证互斥）
+        # 1) 停其它服务。**必须在启动目标之前确认互斥**：DGX Spark 是统一内存，
+        #    两个推理服务同时常驻会直接吃双份显存 → OOM / 被 kernel 杀。所以
+        #    这里不能「失败继续」——停不掉就中止，让任务变 failed 并说清原因。
+        #    即使某 unit 当前看起来 inactive 也照常 stop（幂等且快）：目录里的
+        #    active 状态可能来自上一次探测，不能拿它当「一定没在跑」的依据。
         for s in others:
-            cmd, _plan = _control_cmd(s, "stop", auth_map)
+            cmd, plan = _control_cmd(s, "stop", auth_map)
             if not cmd:
-                logs.append(f"跳过 {s['unit']}（{_plan['note']}）")
-                continue
+                raise RuntimeError(
+                    f"无法停止 {s['unit']}：{plan['note']}；"
+                    f"为避免两个服务同时占用显存，已中止切换到 "
+                    f"{target_unit['unit']}")
             res = _ssh(head_cfg, ssh_cfg, cmd, timeout=180)
-            logs.append(f"已停止 {s['unit']}" if res.ok
-                        else f"停止 {s['unit']} 失败（继续）: {(res.stderr or res.stdout).strip()}")
+            if not res.ok:
+                msg = (res.stderr or res.stdout).strip()
+                raise RuntimeError(
+                    f"停止 {s['unit']} 失败，已中止切换"
+                    f"（避免两个服务同时占用显存）: {msg}")
+            logs.append(f"已停止 {s['unit']}")
         # 2) 容器兜底清理（head + worker 经跳板），清掉可能不在 systemd 会话里的残留容器
         res = _ssh(head_cfg, ssh_cfg, cleanup_cmd, timeout=120)
         if res.ok:

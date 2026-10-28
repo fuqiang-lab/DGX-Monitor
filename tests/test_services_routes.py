@@ -171,3 +171,59 @@ def test_config_save_strips_derived_fields(flask_app, tmp_path):
     disk = json.loads(p.read_text(encoding="utf-8"))
     svc = disk["vllm"]["services"]
     assert all("_has_foo" not in s for s in svc)
+
+
+# ─── 进程页：不能把采集循环饿死 ──────────────────────────────────────────
+
+def test_processes_route_uses_short_timeout(flask_app, monkeypatch):
+    """进程页的 SSH 必须用短超时，不能沿用 command_timeout（默认 90s）。
+
+    回归用例：进程页每 5s 轮询一次、每台设备各起一条 ssh。之前用的是
+    ssh.command_timeout=90s，一旦某次卡住就占住 90 秒，期间采集循环的
+    SSH 全部超时，用户看到「一点进程页，所有设备变红」。
+    """
+    seen: dict = {}
+
+    def fake_fetch(cfg, ssh_cfg, timeout=None):
+        seen["timeout"] = timeout
+        return [{"pid": 1, "user": "root", "cpu": 1.0, "mem": 1.0, "name": "x"}]
+
+    monkeypatch.setattr(app_mod, "fetch_all_processes", fake_fetch)
+    client = flask_app.test_client()
+    r = client.get("/api/processes/spark01")
+
+    assert r.status_code == 200
+    assert r.get_json()["procs"], "应返回进程列表"
+    assert seen.get("timeout") == app_mod._PROCS_TIMEOUT
+    assert app_mod._PROCS_TIMEOUT <= 10, "进程页超时必须远小于 command_timeout"
+
+
+def test_processes_route_dedupes_inflight(flask_app, monkeypatch):
+    """同一台设备已有查询在飞时，不能叠加第二条 SSH。"""
+    calls: list = []
+
+    def slow_fetch(cfg, ssh_cfg, timeout=None):
+        calls.append(timeout)
+        time.sleep(0.3)
+        return [{"pid": 1}]
+
+    monkeypatch.setattr(app_mod, "fetch_all_processes", slow_fetch)
+    client = flask_app.test_client()
+
+    import threading
+    results: list = []
+
+    def hit():
+        results.append(client.get("/api/processes/spark01").get_json())
+
+    t1 = threading.Thread(target=hit)
+    t1.start()
+    time.sleep(0.05)          # 让第一条先进入 in-flight
+    second = client.get("/api/processes/spark01").get_json()
+    t1.join()
+
+    assert len(calls) == 1, f"并发时不应重复调用 SSH（实际 {len(calls)} 次）"
+    assert second.get("busy") is True, "第二条应返回 busy 占位"
+    assert results and results[0]["procs"], "第一条应正常返回"
+    # in-flight 集合必须清空，否则该设备之后永远返回 busy
+    assert "spark01" not in app_mod._procs_inflight

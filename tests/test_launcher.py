@@ -74,6 +74,33 @@ def test_verifies_startup_actually_worked(path):
         f"{path.name} 缺少启动后健康校验"
 
 
+def test_sh_health_probe_is_not_status_alias():
+    """回归用例：`health() { status; }` 会让启动探活永远成功。
+
+    status() 只负责「打印」，恒返回 0。它一旦被当成健康判定，start_background
+    的探活循环第一轮就通过——进程立刻崩、端口从未监听，也照样报「已启动」。
+    这条用例专门防止「又写回 status」这种退化。
+    """
+    src = _read(SH)
+    m = re.search(r"^health\(\)\s*\{(.*?)^\}", src, re.M | re.S)
+    assert m, "dgx-monitor.sh 缺少 health() 定义"
+    body = m.group(1).strip()
+    assert "status" not in body, f"health() 退化成了 status 别名: {body!r}"
+    assert re.search(r"healthy|curl", body), f"health() 未做真实 HTTP 探活: {body!r}"
+
+    # healthy() 本身必须拿 HTTP 状态码，而不是只看进程/端口
+    h = re.search(r"^healthy\(\)\s*\{(.*?)^\}", src, re.M | re.S)
+    assert h, "缺少 healthy() 定义"
+    hbody = h.group(1)
+    assert "curl" in hbody and "http_code" in hbody, \
+        "healthy() 必须用 curl 的 http_code 判定，而不是 pid/端口"
+
+    # 启动探活必须真的调用 health，而不是固定 sleep 后直接宣布成功
+    startup = src[src.index("start_background()"):]
+    assert re.search(r"if\s+health\b", startup), \
+        "start_background 未调用 health() 做启动探活"
+
+
 @pytest.mark.parametrize("path", [SH, PS1], ids=["sh", "ps1"])
 def test_refuses_when_port_busy(path):
     """端口被占用时必须拒绝启动。"""
@@ -177,11 +204,97 @@ def test_cmd_launcher_delegates_to_sh():
     assert "Git Bash not found" in src or "Git Bash" in src
 
 
+def test_cmd_launcher_propagates_exit_code():
+    """`.cmd` 也必须透传退出码。
+
+    回归：结尾的 `pause >nul` / `endlocal` 会让 errorlevel 归零，于是
+    dgx-monitor.cmd stop / status 无论成败都返回 0，调用方（脚本、CI、
+    acceptance.py）完全看不出失败。
+    """
+    src = _read(CMD)
+    assert re.search(r"set\s+\"?RC=%errorlevel%", src), "未捕获 .sh 的退出码"
+    assert re.search(r"exit\s+/b\s+%RC%", src), "未用 exit /b 透传退出码"
+    # 交互式 pause 不能无条件执行，否则非交互调用会卡住
+    assert re.search(r'if\s+"%~1"\s*==?\s*""', src), "pause 未限定为交互式（无参数）调用"
+    # cmd.exe 不认 LF-only 脚本（多个标签会被拼成一行执行），必须 CRLF
+    raw = CMD.read_bytes()
+    assert b"\r\n" in raw and raw.count(b"\n") == raw.count(b"\r\n"), \
+        "dgx-monitor.cmd 必须是 CRLF 换行"
+    # GBK 控制台下 UTF-8 中文注释会被截断成命令执行，.cmd 只能写 ASCII
+    raw.decode("ascii")
+
+
+@pytest.mark.parametrize("path", [SH, PS1], ids=["sh", "ps1"])
+def test_status_exit_code_contract(path):
+    """status 退出码：0=在运行，3=未运行（见 AGENTS.md）。
+
+    回归：dgx-monitor.sh 的 `status) status ;;` 恒返回 0，start.ps1 只看
+    PID 文件（游离进程判成未运行）——两套入口的契约必须一致。
+    """
+    src = _read(path)
+    if path is SH:
+        m = re.search(r"^status_action\(\)\s*\{(.*?)^\}", src, re.M | re.S)
+        assert m, "dgx-monitor.sh 缺少 status_action()"
+        body = m.group(1)
+        assert "running_now" in body, "status 判定必须包含「端口被占用」（游离进程）"
+        assert "return 3" in body, "未运行时应返回 3"
+        assert re.search(r"status\)\s+status_action", src), \
+            "非交互 status 动作未接上 status_action"
+    else:
+        assert "exitCode = 3" in src, "start.ps1 status 未实现 3=未运行"
+        assert "Test-Running" in src, "start.ps1 status 未判定游离进程"
+
+
+def test_sh_stop_failure_is_reported():
+    """stop 未释放端口时必须返回非 0，restart 也要据此中止。
+
+    旧实现无论成败都返回 0，restart 于是接着启动 → 撞端口 → 报「重启完成」。
+    """
+    src = _read(SH)
+    body = re.search(r"^stop\(\)\s*\{(.*?)^\}", src, re.M | re.S)
+    assert body, "dgx-monitor.sh 缺少 stop()"
+    assert "return 1" in body.group(1), "stop 失败（端口仍占用）未返回非 0"
+    rst = re.search(r"^restart\(\)\s*\{(.*?)^\}", src, re.M | re.S)
+    assert rst, "dgx-monitor.sh 缺少 restart()"
+    assert re.search(r"if\s+!\s*stop", rst.group(1)), "restart 未检查 stop 的返回值"
+
+
+def test_gitattributes_pins_shell_scripts_to_lf():
+    """`.sh` 必须固定 LF。
+
+    仓库默认 autocrlf=true 的 Windows 机器上，`.sh` 会被检出成 CRLF，
+    Linux 容器里 `#!/bin/sh` 直接报 `$'\\r': command not found`——
+    容器起不来，而日志里只看到一条莫名其妙的报错。
+    """
+    p = ROOT / ".gitattributes"
+    assert p.exists(), "缺少 .gitattributes"
+    src = _read(p)
+    assert re.search(r"\*\.sh\s+text\s+eol=lf", src), "未把 *.sh 固定为 LF"
+    assert re.search(r"\*\.cmd\s+text\s+eol=crlf", src), "未把 *.cmd 固定为 CRLF"
+
+
 def test_gitignore_covers_runtime_artifacts():
     """启动器产物不能进版本库。"""
     gi = _read(ROOT / ".gitignore")
     for f in (".dgx-monitor.pid", ".dgx-monitor.log", ".dgx-monitor.log.err"):
         assert f in gi, f".gitignore 未忽略 {f}"
+
+
+def test_docker_entrypoint_has_no_hardcoded_home():
+    """容器入口不能写死宿主机的 Windows 用户名。
+
+    回归：`replace(r'C:\\Users\\fuqia\\.ssh', '/root/.ssh')` 只对作者的机器
+    有效；换一台机器（用户名不同）后 Include / IdentityFile 全部指向不存在
+    的路径，症状是「容器里所有设备 Host key / key 加载失败」。
+    """
+    src = _read(ROOT / "docker-entrypoint.sh")
+    # 注释里可以引用反面写法做说明，只检查真正会执行的代码
+    code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+    assert "fuqia" not in code, "docker-entrypoint.sh 仍写死了 C:\\Users\\fuqia"
+    assert re.search(r"Users", code) and re.search(r"re\.compile", code), \
+        "未按 `X:\\Users\\<任意用户名>` 泛化匹配 Windows 主目录"
+    # NVIDIA Sync 的 key 路径含空格（"NVIDIA Corporation"），必须单独匹配
+    assert "nvidia corporation" in src.lower()
 
 
 def test_readme_documents_launchers():

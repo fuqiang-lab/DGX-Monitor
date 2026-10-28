@@ -95,6 +95,82 @@ def test_switch_start_failure_marks_failed(monkeypatch):
     assert final["status"] == "failed"
 
 
+def test_switch_aborts_when_stop_fails(monkeypatch):
+    """stop 失败必须中止切换，绝不能继续 start。
+
+    DGX Spark 是统一内存：两个推理服务同时常驻会吃双份显存 → OOM。
+    旧实现是「失败继续」，最终两个服务一起跑，面板只显示切换成功。
+    """
+    remote = install(monkeypatch, FakeRemote(active={"dspark-0731-stage.service": "active"}))
+    remote.fail_stop = True
+    tasks = TaskManager()
+    tid, err = vllm_switch(make_cfg(), DEVICES, SSH_CFG,
+                           "deepseek-v4-flash-vision-exp", tasks)
+    assert err is None and tid is not None
+    final = prom(tasks)
+    assert final["status"] == "failed"
+    cmds = [c for _, c, _ in remote.calls]
+    assert not any(c.startswith("sudo systemctl start") for c in cmds), \
+        "stop 失败后不得继续 start（会同时跑两个服务）"
+    assert "中止切换" in final["message"]
+
+
+def test_check_systemctl_auth_accepts_broad_nopasswd(monkeypatch):
+    """`(ALL) NOPASSWD: ALL` 必须视为所有 unit 已授权。
+
+    与 power_auth_from_sudoers 口径保持一致：否则电源按钮可用、服务控制却
+    报未授权，用户按提示加了 sudoers 也没用（本来就已授权）。
+    """
+    from dgx_monitor import control as control_mod
+    from dgx_monitor.ssh import SSHResult
+
+    broad = ("用户 fuqiang 可以在 fq-dgx-01 上运行以下命令：\n"
+             "    (ALL : ALL) NOPASSWD: ALL\n")
+    monkeypatch.setattr(control_mod, "_ssh",
+                        lambda *a, **k: SSHResult(0, broad, ""))
+    got = control_mod.check_systemctl_auth({"id": "h"}, SSH_CFG,
+                                           ["dsv41.service", "dspark-vllm.service"])
+    assert got == {"dsv41.service": True, "dspark-vllm.service": True}
+
+    # 只允许需要密码的 ALL 时仍然不能放行
+    cod = ("用户 fuqiang 可以在 fq-dgx-01 上运行以下命令：\n"
+           "    (ALL : ALL) ALL\n")
+    monkeypatch.setattr(control_mod, "_ssh",
+                        lambda *a, **k: SSHResult(0, cod, ""))
+    got = control_mod.check_systemctl_auth({"id": "h"}, SSH_CFG, ["dsv41.service"])
+    assert got == {"dsv41.service": False}
+
+
+def test_task_manager_never_evicts_running_tasks():
+    """任务队列上限只淘汰**已结束**的任务。
+
+    running 任务被挤掉后前端永远轮询不到最终状态（表现为「一直进行中」），
+    而控制类任务（重启/切换服务）恰恰可能跑很久。
+    """
+    import threading
+
+    tm = TaskManager(max_tasks=2)
+    gate = threading.Event()
+    long_tid = tm.start("long", "长任务", lambda: (gate.wait(5), "ok")[1])
+
+    def wait_done(tid):
+        for _ in range(400):
+            t = next(x for x in tm.list() if x["id"] == tid)
+            if t["status"] != "running":
+                return
+            time.sleep(0.005)
+        raise AssertionError("任务未结束")
+
+    for _ in range(3):
+        tid = tm.start("quick", "快任务", lambda: "ok")
+        wait_done(tid)
+
+    ids = [t["id"] for t in tm.list()]
+    assert long_tid in ids, "运行中的任务被队列上限挤掉了"
+    assert len(ids) <= 2, "已结束任务应被淘汰到上限内"
+    gate.set()
+
+
 def test_switch_unknown_target_rejected_without_ssh(remote):
     tasks = TaskManager()
     tid, err = vllm_switch(make_cfg(), DEVICES, SSH_CFG, "nope", tasks)

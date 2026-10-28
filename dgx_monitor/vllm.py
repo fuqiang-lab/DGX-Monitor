@@ -288,12 +288,13 @@ def fetch_status(cfg: dict, devices: list[dict], ssh_cfg: dict) -> dict:
             out["model"] = models[0].get("id", out["model"])
         return out
 
-    # 2) SSH 兜底：在 head 机本地 curl（127.0.0.1 必达）
+    # 2) SSH 兜底：在 head 机本地 curl（端口跟随 api_base，不再写死 8888）
     head_cfg = _head_cfg_of(cfg, devices)
+    local = discover.local_http_base(cfg.get("api_base", ""))
     if head_cfg:
         res = ssh.run(
             head_cfg,
-            "curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8888/health",
+            f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 5 {local}/health",
             timeout=15, connect_timeout=int(ssh_cfg.get("connect_timeout", 8)),
             batch_mode=bool(ssh_cfg.get("batch_mode", True)),
         )
@@ -303,7 +304,7 @@ def fetch_status(cfg: dict, devices: list[dict], ssh_cfg: dict) -> dict:
             out["source"] = "ssh"
             res2 = ssh.run(
                 head_cfg,
-                "curl -s http://127.0.0.1:8888/metrics",
+                f"curl -s {local}/metrics",
                 timeout=20, connect_timeout=int(ssh_cfg.get("connect_timeout", 8)),
                 batch_mode=bool(ssh_cfg.get("batch_mode", True)),
             )
@@ -317,8 +318,9 @@ def fetch_status(cfg: dict, devices: list[dict], ssh_cfg: dict) -> dict:
                 out["metrics_available"] = True
             else:
                 out["metrics_note"] = _metrics_note(None, spec)
-            out["version"] = _probe_ssh_version(head_cfg, ssh_cfg)
-            models = discover.fetch_api_models_ssh(head_cfg, ssh_cfg, api_key)
+            out["version"] = _probe_ssh_version(head_cfg, ssh_cfg, local)
+            models = discover.fetch_api_models_ssh(head_cfg, ssh_cfg, api_key,
+                                                   cfg.get("api_base", ""))
             if models:
                 out["models"] = models
                 out["model"] = models[0].get("id", out["model"])
@@ -332,11 +334,12 @@ def fetch_status(cfg: dict, devices: list[dict], ssh_cfg: dict) -> dict:
     return out
 
 
-def _probe_ssh_version(head_cfg: dict, ssh_cfg: dict) -> str | None:
+def _probe_ssh_version(head_cfg: dict, ssh_cfg: dict,
+                       local_base: str = "http://127.0.0.1:8888") -> str | None:
     """SSH 兜底取版本：SGLang 走 /get_server_info，vLLM 走 /version。"""
     cmd = (
         "for p in /version /get_server_info; do "
-        "out=$(curl -s -m 5 -w '\\n%{http_code}' http://127.0.0.1:8888$p 2>/dev/null); "
+        f"out=$(curl -s -m 5 -w '\\n%{{http_code}}' {local_base}$p 2>/dev/null); "
         "code=$(printf '%s' \"$out\" | tail -n1); "
         "body=$(printf '%s' \"$out\" | sed '$d'); "
         "if [ \"$code\" = \"200\" ]; then printf '%s' \"$body\"; break; fi; "

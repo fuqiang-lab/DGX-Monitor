@@ -51,7 +51,13 @@
     listEl.appendChild(deviceRow({}));
   });
 
-  // 收集表单值
+  // 收集表单值（**只需提交表单里真正编辑过的字段**）
+  //
+  // 后端 PUT /api/config 是「提交什么改什么」的合并语义（见 app.py 的
+  // _deep_merge）：没提交的键保持旧值。所以这里刻意不拼 db_path / listen /
+  // fanboard / vllm.engine 等本页没有输入框的字段——以前把它们连同上一次的
+  // 表单快照一起提交（db_path 写死成默认库、listen 写死成 127.0.0.1:5000），
+  // 会把用户的真实配置覆盖掉。
   function collect() {
     const devs = [];
     listEl.querySelectorAll(".device-block").forEach((b) => {
@@ -69,7 +75,7 @@
       collect_interval: parseInt(document.getElementById("collect_interval").value, 10) || 5,
       history_points: parseInt(document.getElementById("history_points").value, 10) || 600,
       storage: {
-        db_path: "data/metrics.db",
+        // db_path 不提交：后端合并时保留原值（本页没有该输入框）
         retention_days: parseInt(document.getElementById("retention_days").value, 10) || 0,
       },
       dashboard: {
@@ -84,15 +90,16 @@
       ssh: {
         connect_timeout: parseInt(document.getElementById("ssh_connect_timeout").value, 10) || 8,
         command_timeout: parseInt(document.getElementById("ssh_command_timeout").value, 10) || 90,
-        batch_mode: true,
       },
       vllm: {
         api_base: document.getElementById("vllm_api_base").value.trim(),
         api_key: document.getElementById("vllm_api_key").value,
         head_device: document.getElementById("vllm_head").value.trim(),
-        unit_pattern: document.getElementById("vllm_unit_pattern").value.trim() || "dspark-*",
+        // 留空即清空，由后端回退默认通配（dspark-*,dsv41*）。
+        // 以前兜底成 "dspark-*" 会在用户清空时**悄悄收窄**成只匹配 vLLM，
+        // 正是「SGLang 服务发现不到」的成因。
+        unit_pattern: document.getElementById("vllm_unit_pattern").value.trim(),
       },
-      listen: { host: "127.0.0.1", port: 5000 },
     };
   }
 
@@ -195,7 +202,7 @@
       document.getElementById("vllm_api_key").placeholder =
         v._has_api_key ? "已设置，留空保持不变" : "";
       document.getElementById("vllm_head").value = v.head_device || "";
-      document.getElementById("vllm_unit_pattern").value = v.unit_pattern || "dspark-*";
+      document.getElementById("vllm_unit_pattern").value = v.unit_pattern || "dspark-*,dsv41*";
       // 引擎可手工指定时回显提示（实际探测结果优先，见 applyEngineLabel）
       if (v.engine && v.engine !== "auto") {
         applyEngineLabel({ id: v.engine, label: v.engine === "sglang" ? "SGLang" : v.engine });

@@ -61,6 +61,35 @@ def test_extract_launch_meta_env_variant():
     assert meta["container"] == ""
 
 
+def test_extract_launch_meta_container_covers_sglang():
+    """容器名不能只认 vllm/dspark：本项目实际跑 SGLang（lmsysorg/sglang 镜像）。
+
+    漏认会让「切换服务」找不到目标容器、面板显示空容器名。
+    """
+    for text, want in [
+        ('NAME="sglang_dsv41"\n', "sglang_dsv41"),
+        ('NAME=sglang-dsv41\n', "sglang-dsv41"),
+        ('NAME="dsv41-sglang"\n', "dsv41-sglang"),
+        ('NAME="vllm_ds4_0731"\n', "vllm_ds4_0731"),
+    ]:
+        assert discover.extract_launch_meta(text)["container"] == want
+
+
+# ---------- SSH 兜底的本地地址 ----------
+
+def test_local_http_base_keeps_configured_port():
+    """改端口后 SSH 兜底必须跟着变（旧实现写死 127.0.0.1:8888）。"""
+    assert discover.local_http_base("http://192.168.0.86:8000") == "http://127.0.0.1:8000"
+    assert discover.local_http_base("http://192.168.0.86:8888") == "http://127.0.0.1:8888"
+    # 无 scheme / 无端口 / 空值都要稳
+    assert discover.local_http_base("192.168.0.86:9000") == "http://127.0.0.1:9000"
+    assert discover.local_http_base("") == "http://127.0.0.1:8888"
+    assert discover.local_http_base("http://host") == "http://127.0.0.1:80"
+    assert discover.local_http_base("https://host:443") == "http://127.0.0.1:443"
+    # 非法端口不应抛异常
+    assert discover.local_http_base("http://host:notaport") == "http://127.0.0.1:8888"
+
+
 def test_resolve_referenced_sh_with_var_prefix():
     text = ('REPO="/srv/dspark/ds4-vision-recipe"\n'
             'LAUNCHER="$REPO/launchers/ds4-vision-tp2-fq.sh"\n'
@@ -165,6 +194,29 @@ def test_dedupe_models_keeps_modeless_unit():
     assert m1["carriers"] == 2 and m1["unit"] == "dspark-a.service"
     c = next(r for r in rows if r["model"] == "")
     assert c["unit"] == "dspark-c.service" and c["carriers"] == 1
+
+
+def test_dedupe_models_keeps_unknown_enabled():
+    """回退视图的 enabled 是字符串 "unknown"，不能被 bool() 变成 True。
+
+    `bool("unknown") is True`——旧实现会把「没探测到」显示成「已启用」，
+    与实际状态恰好相反（用户会以为服务已设为开机自启）。
+    """
+    table = [
+        {"unit": "u1.service", "model": "m1", "active": "unknown",
+         "enabled": "unknown", "default": False, "label": "U1",
+         "container": "", "max_model_len": "", "source": "config"},
+        {"unit": "u2.service", "model": "m2", "active": "unknown",
+         "enabled": False, "default": False, "label": "U2",
+         "container": "", "max_model_len": "", "source": "config"},
+        {"unit": "u3.service", "model": "m3", "active": "active",
+         "enabled": True, "default": False, "label": "U3",
+         "container": "", "max_model_len": "", "source": "config"},
+    ]
+    rows = {r["model"]: r for r in discover._dedupe_models(table)}
+    assert rows["m1"]["enabled"] == "unknown"
+    assert rows["m2"]["enabled"] is False
+    assert rows["m3"]["enabled"] is True
 
 
 # ---------- 切换目标解析 ----------

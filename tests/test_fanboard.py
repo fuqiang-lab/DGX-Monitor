@@ -355,6 +355,27 @@ def test_fan_state_from_realtime(monkeypatch):
     assert st["server_fan_count"] == 2
 
 
+def test_fan_state_tolerates_non_numeric_fan_field(monkeypatch):
+    """板子返回的 fan 字段不保证是数字（"fan1"/null/字符串）→ 不能抛异常。
+
+    旧实现 `int(f.get("fan", -1))` 遇到非数字会在 next() 里抛 ValueError，
+    fan_state 直接 500，整个风扇卡片变空白（而其它风扇其实读得到）。
+    """
+    op = _FakeURLopener(responses={
+        "/api/realtime": (200, json.dumps({
+            "fans": [
+                {"fan": None, "mode": "auto", "duty": 30},
+                {"fan": "fan1", "mode": "auto", "duty": 31},
+                {"fan": 1, "mode": "manual", "duty": 70, "manual_duty": 70},
+            ],
+        })),
+    })
+    _inject_http(monkeypatch, op)
+    st = _mk_reporter().fan_state()
+    assert st["mode"] == "manual"
+    assert st["speed"] == 70
+
+
 def test_fan_state_fallback_on_error(monkeypatch):
     import urllib.error
     op = _FakeURLopener(errors={
@@ -369,9 +390,50 @@ def test_fan_state_fallback_on_error(monkeypatch):
     assert st["speed"] == 60
 
 
-def test_fan_state_commandable():
+def test_fan_state_commandable(monkeypatch):
+    # 必须注入假 HTTP：否则这条用例会真的去连 fanboard-cdb4.local
+    _inject_http(monkeypatch, _FakeURLopener())
     assert _mk_reporter().fan_state()["commandable"] is True
     assert _mk_reporter({"enabled": False}).fan_state()["commandable"] is False
+
+
+def test_fan_state_prefers_cache_and_avoids_repeated_http(monkeypatch):
+    """fan_state 不能每次都同步打板子。
+
+    前端每个轮询周期都会调 /api/fanboard/fan；旧实现每次 fetch_realtime()，
+    板子慢/掉线时直接拖住服务端。采集线程已每 poll_interval_s 后台刷缓存，
+    这里只允许「缓存缺失或过期」时才同步补一次。
+    """
+    op = _FakeURLopener(responses={
+        "/api/realtime": (200, json.dumps({
+            "fans": [{"fan": 1, "mode": "manual", "duty": 70, "manual_duty": 70}],
+        })),
+    })
+    _inject_http(monkeypatch, op)
+    r = _mk_reporter()
+    assert r.fan_state()["mode"] == "manual"      # 首次：缓存为空 → 拉一次
+    assert len(op.calls) == 1
+    assert r.fan_state()["mode"] == "manual"      # 第二次：命中缓存 → 不再请求
+    assert len(op.calls) == 1
+    # 缓存过期后才重新拉取
+    r._fan_state_at -= (r._fan_state_ttl + 1)
+    r.fan_state()
+    assert len(op.calls) == 2
+
+
+def test_fanboard_disabled_by_default():
+    """没有 fanboard 段时不得启动任何板子请求（默认必须 opt-in）。"""
+    r = FanboardReporter({"devices": []}, {})
+    assert r.enabled is False
+    assert r.base_url == ""
+    st = r.fan_state()
+    assert st["commandable"] is False
+    assert st["mode"] == "unknown"
+
+    # 只开 enabled 但没填 base_url 也不算可用（避免去连不存在的默认地址）
+    r2 = FanboardReporter({"fanboard": {"enabled": True}}, {})
+    assert r2.base_url == ""
+    assert r2.fan_state()["commandable"] is False
 
 
 def test_frontend_guidance_matches_http_scheme():

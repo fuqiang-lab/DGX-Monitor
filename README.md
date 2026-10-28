@@ -355,7 +355,7 @@ python -c "import sqlite3;print(sqlite3.connect('data/metrics.db').execute('PRAG
 ## 测试
 
 ```bash
-python -m pytest tests/    # 解析逻辑 + API 路由 + 配置校验 单测（229 项，全部离线）
+python -m pytest tests/    # 解析逻辑 + API 路由 + 配置校验 单测（325 项，全部离线）
 ```
 
 性能相关的回归护栏（改动上述四处前请确认它们仍绿）：
@@ -395,5 +395,5 @@ dgx-monitor/
 ├── scripts/fanboard-serial-capture.py  # FanBoard 串口离线抓帧探测（选装，root）
 ├── scripts/fanboard-web-sniffer.js     # 配网页 XHR/fetch/WS 嗅探（选装，DevTools 粘贴）
 ├── scripts/fanboard-protocol-probe-checklist.md # 探测协议的操作清单
-└── tests/                    # pytest 单测（229 项，全部离线）
+└── tests/                    # pytest 单测（325 项，全部离线）
 ```

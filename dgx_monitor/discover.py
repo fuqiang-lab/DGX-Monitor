@@ -30,6 +30,7 @@ import json
 import re
 import shlex
 import time
+from urllib.parse import urlsplit
 
 import requests
 
@@ -49,7 +50,11 @@ _RE_SERVED_ENV = re.compile(r"SERVED_MODEL_NAME\s*=\s*[\"']?([A-Za-z0-9_.\-/]+)[
 # 兜底：无 served-name 时取 --model 路径末段（尽力提示，不保证等于 API id）
 _RE_MODEL_ARG = re.compile(r"--model\s+[\"']?([A-Za-z0-9_./\-]+)[\"']?")
 # 容器名：launcher 脚本常见 NAME="vllm_xxx" 写法（配合 docker run --name "$NAME"）
-_RE_CONTAINER = re.compile(r"(?:^|\s)NAME\s*=\s*[\"']?(vllm[A-Za-z0-9_.\-]*|dspark[A-Za-z0-9_.\-]*)[\"']?")
+# 必须同时覆盖 SGLang：本项目实际跑 `lmsysorg/sglang` 镜像，容器名多为
+# `sglang-*` / `dsv41*`。只认 vllm/dspark 会让「切换服务」找不到目标容器。
+_RE_CONTAINER = re.compile(
+    r"(?:^|\s)NAME\s*=\s*[\"']?"
+    r"((?:vllm|dspark|sglang|dsv41)[A-Za-z0-9_.\-]*)[\"']?")
 # 上下文长度：--max-model-len N / MAX_MODEL_LEN=N
 _RE_MAXLEN = re.compile(r"--max-model-len\s+(\d+)|MAX_MODEL_LEN\s*=\s*[\"']?(\d+)[\"']?")
 
@@ -218,12 +223,33 @@ def fetch_api_models(base: str, api_key: str) -> list[dict]:
     return parse_api_models(obj)
 
 
-def _fetch_api_models_ssh(head: dict, ssh_cfg: dict, api_key: str) -> list[dict]:
+def local_http_base(api_base: str) -> str:
+    """把 api_base 换成 head 机上可用的**回环**地址（SSH 兜底命令在 head 执行）。
+
+    以前 SSH 兜底写死 `http://127.0.0.1:8888`：用户把服务改到 8000 端口后，
+    直连 LAN 正常、SSH 兜底却永远失败（表现为「head 本地明明在跑，面板说不可达」）。
+    这里只替换 host、保留端口：
+      - 本地一律用 http（TLS 通常终结在反代上，回环到推理服务是明文）；
+      - 没配 api_base / 解析失败时回退历史默认 127.0.0.1:8888。
+    """
+    raw = (api_base or "").strip()
+    if not raw:
+        return "http://127.0.0.1:8888"
+    try:
+        u = urlsplit(raw if "//" in raw else "http://" + raw)
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except ValueError:
+        return "http://127.0.0.1:8888"
+    return f"http://127.0.0.1:{port}"
+
+
+def _fetch_api_models_ssh(head: dict, ssh_cfg: dict, api_key: str,
+                          api_base: str = "") -> list[dict]:
     """SSH 兜底：head 本地 curl /v1/models 取完整档案。"""
     if not head:
         return []
     key = api_key or ""
-    cmd = ("curl -s --max-time 6 http://127.0.0.1:8888/v1/models "
+    cmd = (f"curl -s --max-time 6 {local_http_base(api_base)}/v1/models "
            f"-H 'Authorization: Bearer {key}' 2>/dev/null")
     res = _ssh(head, ssh_cfg, cmd, timeout=20)
     if not res.ok or not res.stdout:
@@ -397,7 +423,11 @@ def unit_active_states(head: dict, ssh_cfg: dict, units: list[str]) -> dict:
 
 
 def _primary_of_group(group: list[dict]) -> dict:
-    """模型组内主承载服务：active > enabled(default 标记) > 表内第一个。"""
+    """模型组内主承载服务：active > default 标记 > 表内第一个。
+
+    （`enabled` 不参与：它可能只是字符串 "unknown"，`bool("unknown")` 为 True，
+    会让「没探测到」反而优先于已知信息。）
+    """
     for u in group:
         if u["active"] == "active":
             return u
@@ -405,6 +435,17 @@ def _primary_of_group(group: list[dict]) -> dict:
         if u.get("default"):
             return u
     return group[0]
+
+
+def _enabled_flag(v):
+    """unit 的 enabled 三态：True / False / "unknown"。
+
+    head 不可达时回退视图用字符串 "unknown" 占位，而 `bool("unknown")` 是 True
+    ——会把这个「未探测」显示成「已启用」。保持原字符串让调用方自行区分。
+    """
+    if isinstance(v, str):
+        return v
+    return bool(v)
 
 
 def build_catalog(head: dict, ssh_cfg: dict, cfg: dict) -> dict:
@@ -480,7 +521,8 @@ def build_catalog(head: dict, ssh_cfg: dict, cfg: dict) -> dict:
                 api_models = []
             if not api_models:
                 api_models = _fetch_api_models_ssh(head, ssh_cfg,
-                                                   vllm.get("api_key", ""))
+                                                   vllm.get("api_key", ""),
+                                                   vllm.get("api_base", ""))
         out["api_models"] = api_models
         if api_models:
             out["api_model"] = api_models[0].get("id", "")
@@ -586,7 +628,7 @@ def _dedupe_models(table: list[dict]) -> list[dict]:
             "label": primary.get("label") or primary.get("unit") or "",
             "unit": primary.get("unit") or "",
             "active": primary.get("active", ""),
-            "enabled": bool(primary.get("enabled")),
+            "enabled": _enabled_flag(primary.get("enabled")),
             "container": primary.get("container") or "",
             "max_model_len": primary.get("max_model_len") or "",
             "default": bool(primary.get("default")),

@@ -14,6 +14,7 @@ systemd 服务 / Docker 容器 / Top 进程 —— 这些 sparkDash 不采集，
 """
 from __future__ import annotations
 
+import re
 import time
 
 from . import ssh
@@ -109,7 +110,7 @@ done
 [ "$fmax" = "0" ] && echo "fan:none"
 echo "===SVC==="
 __SVC_CMD__
-if sudo -n -l 2>&1 | grep -q 'dspark-vllm'; then echo "VLLM_SUDO=ok"; else echo "VLLM_SUDO=no"; fi
+if sudo -n -l 2>&1 | grep -q 'systemctl'; then echo "VLLM_SUDO=ok"; else echo "VLLM_SUDO=no"; fi
 docker ps --format '{{.Names}}\t{{.Status}}\t{{.Image}}' 2>&1 | head -6 || true
 echo "===PROC==="
 ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu --no-headers | head -8
@@ -117,16 +118,55 @@ echo "===END==="
 """
 
 
-def build_probe(role: str) -> str:
+def _unit_grep_regex(vllm_cfg: dict | None) -> str:
+    """把 vllm.unit_pattern（逗号分隔通配）+ vllm.service 转成 grep -E 正则。
+
+    为什么不在探针里直接写 unit 名：本项目实际跑的是 SGLang（`dsv41.service`），
+    旧探针写死 `dspark-vllm.service` 后，详情页永远显示「SGLang inactive」。
+    这里统一从配置派生，换引擎/改名都不用再改代码。
+    """
+    from .discover import split_patterns  # 延迟导入：避免模块级互相牵扯
+
+    alts: list[str] = []
+    for pat in split_patterns((vllm_cfg or {}).get("unit_pattern")):
+        # glob → 正则：先转义全部元字符，再把 \* 还原成 .*
+        # （re.escape 会连 `-` 一起转义成 `\-`，在字符类外等价但可读性差，顺手还原）
+        rgx = re.escape(pat).replace(r"\*", ".*").replace(r"\-", "-")
+        alts.append(rgx)
+    svc = ((vllm_cfg or {}).get("service") or "").strip()
+    if svc:
+        alts.append(re.escape(svc))
+    # 去重且保持顺序
+    seen: set[str] = set()
+    uniq = [a for a in alts if not (a in seen or seen.add(a))]
+    return "|".join(uniq) or r"dspark-.*|dsv41.*"
+
+
+def build_probe(role: str, vllm_cfg: dict | None = None) -> str:
     """按角色生成探测脚本。
 
-    仅 head 机查询 dspark-vllm systemd 服务；worker 机的 vLLM 由 head
-    统一管理（本机不存在该 unit），用 roll-managed + VLLM_ROLE 标记占位，
-    避免误报 inactive（与 sparkDash 的 worker 语义一致）。
+    仅 head 机查询推理服务 systemd unit；worker 机的服务由 head 统一管理
+    （本机不存在该 unit），用 roll-managed + VLLM_ROLE 标记占位，避免误报
+    inactive（与 sparkDash 的 worker 语义一致）。
+
+    `vllm_cfg` 决定「查哪个 unit」：从 unit_pattern（默认 `dspark-*,dsv41*`）
+    与 vllm.service 派生，**不再写死 dspark-vllm.service**。多个 unit 中只要
+    有一个 active 就算服务在跑（切换窗口内可能短暂并存）。
     """
-    svc_cmd = "systemctl is-active dspark-vllm.service 2>&1 || true"
     if role != "head":
         svc_cmd = 'echo "roll-managed"\necho "VLLM_ROLE=worker"'
+    else:
+        regex = _unit_grep_regex(vllm_cfg)
+        svc_cmd = (
+            'hit=""\n'
+            "for u in $(systemctl list-units --type=service --all --no-legend "
+            "2>/dev/null | awk '{print $1}' | grep -E '" + regex + "'); do\n"
+            '  st=$(systemctl is-active "$u" 2>/dev/null || true)\n'
+            '  printf \'VLLM_UNIT=%s:%s\\n\' "$u" "$st"\n'
+            '  if [ "$st" = "active" ]; then hit="$u"; fi\n'
+            "done\n"
+            'if [ -n "$hit" ]; then echo "active"; else echo "inactive"; fi'
+        )
     return (PROBE_TEMPLATE
             .replace("__SVC_CMD__", svc_cmd)
             .replace("__NVERR_CMD__", NVERR_CMD)
@@ -324,9 +364,10 @@ def parse_gpu_sections(chunks: list[str], meminfo: dict, kind: str = "spark") ->
         vram = _smi_number(parts[2]) or 0.0
         processes.append({"pid": pid, "name": parts[1] or "unknown", "vramMB": round(vram)})
     processes.sort(key=lambda p: p["vramMB"], reverse=True)
-    processes = processes[:5]
-
+    # 求和必须在截断**之前**：Top5 只是展示用，用截断后的列表求和会让显存
+    # 占用系统性偏低（进程多时少算几十 GB），进而影响统一内存百分比与告警。
     compute_sum = sum(p["vramMB"] for p in processes)
+    processes = processes[:5]
 
     # 三级回落
     used = _smi_number(name_parts[1]) if len(name_parts) > 2 else None
@@ -401,6 +442,9 @@ def parse_gpu_sections(chunks: list[str], meminfo: dict, kind: str = "spark") ->
             "available": round(float(available)),
         },
         "processes": processes,
+        # 全量进程显存之和（processes 只是 Top5 展示用）：
+        # 统一内存的 GPU 侧必须用全量，否则进程多时严重偏低。
+        "processVramMB": round(compute_sum),
         "throttle": {
             "thermal": bool(thermal),
             "hwSlowdown": bool(hw_slowdown),
@@ -415,11 +459,17 @@ def parse_gpu_sections(chunks: list[str], meminfo: dict, kind: str = "spark") ->
     }
 
 
-def parse_unified_memory(meminfo: dict, processes: list[dict]) -> dict:
-    """GB10 共享内存池：GPU 侧按 compute-apps 求和，CPU 侧为系统用量减去 GPU 部分。"""
+def parse_unified_memory(meminfo: dict, processes: list[dict] | None = None,
+                         gpu_used_mb: float | None = None) -> dict:
+    """GB10 共享内存池：GPU 侧按 compute-apps 求和，CPU 侧为系统用量减去 GPU 部分。
+
+    `gpu_used_mb` 优先于 `processes` 求和：`processes` 通常只有展示用的 Top5，
+    直接求和会漏掉其余进程（显存占用偏低几十 GB）。调用方应传全量之和。
+    """
     total_kb = float(meminfo.get("total_kb", 0))
     avail_kb = float(meminfo.get("available_kb", 0))
-    gpu_used_mb = float(sum(p.get("vramMB", 0) for p in processes))
+    if gpu_used_mb is None:
+        gpu_used_mb = float(sum(p.get("vramMB", 0) for p in (processes or [])))
     cpu_used_kb = max(0.0, (total_kb - avail_kb) - gpu_used_mb * 1024.0)
     total_mb = round(total_kb / 1024.0)
     cpu_used_mb = round(cpu_used_kb / 1024.0)
@@ -647,7 +697,8 @@ def parse_probe(text: str, kind: str = "spark") -> dict:
                           "available": 0, "percentage": 0, "oomRisk": "low",
                           "bandwidth": {"current": 0.0, "peak": 400.0}},
         "hardware": {"temps": {}, "fan": None},
-        "services": {"vllm_active": None, "sudo_ok": True, "containers": []},
+        "services": {"vllm_active": None, "sudo_ok": True, "containers": [],
+                     "units": []},
         "procs": [],
     }
 
@@ -673,7 +724,9 @@ def parse_probe(text: str, kind: str = "spark") -> dict:
     gpu_meminfo = parse_meminfo(gpu_chunks[3] if len(gpu_chunks) > 3 else "")
     result["gpu"] = parse_gpu_sections(gpu_chunks, gpu_meminfo, kind=kind)
     result["unifiedMemory"] = parse_unified_memory(
-        gpu_meminfo, result["gpu"].get("processes", []))
+        gpu_meminfo,
+        result["gpu"].get("processes", []),
+        gpu_used_mb=result["gpu"].get("processVramMB"))
 
     # ── CPU（三段：stat / cpuinfo / 温度）─────────────────────────────
     cpu_chunks = _chunks(_section(text, "CPU", "NET"))
@@ -742,6 +795,11 @@ def parse_probe(text: str, kind: str = "spark") -> dict:
             result["services"]["worker"] = line == "VLLM_ROLE=worker"
         elif line.startswith("VLLM_SUDO="):
             result["services"]["sudo_ok"] = line == "VLLM_SUDO=ok"
+        elif line.startswith("VLLM_UNIT="):
+            # 形如 `VLLM_UNIT=dsv41.service:active`；unit 名不含冒号，rsplit 稳妥
+            unit, _, st = line[len("VLLM_UNIT="):].rpartition(":")
+            if unit:
+                result["services"]["units"].append({"unit": unit, "state": st})
         elif "\t" in line:
             parts = line.split("\t")
             if len(parts) >= 2:
@@ -756,12 +814,18 @@ def parse_probe(text: str, kind: str = "spark") -> dict:
     return result
 
 
-def fetch_all_processes(alias_or_cfg, ssh_cfg: dict) -> list[dict]:
-    """SSH 实时获取设备全量进程（不截断）。alias_or_cfg 为设备 dict 或别名。"""
+def fetch_all_processes(alias_or_cfg, ssh_cfg: dict,
+                        timeout: int | None = None) -> list[dict]:
+    """SSH 实时获取设备全量进程（不截断）。alias_or_cfg 为设备 dict 或别名。
+
+    `timeout` 覆盖 ssh.command_timeout：进程页这类"看一眼"的辅助查询应给
+    短超时，避免一条慢 SSH 占住通道、把周期采集一起拖成超时。
+    """
     res = ssh.run(
         alias_or_cfg,
         "ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu --no-headers",
-        timeout=int(ssh_cfg.get("command_timeout", 90)),
+        timeout=int(timeout if timeout is not None
+                    else ssh_cfg.get("command_timeout", 90)),
         connect_timeout=int(ssh_cfg.get("connect_timeout", 8)),
         batch_mode=bool(ssh_cfg.get("batch_mode", True)),
     )
@@ -779,13 +843,16 @@ class DeviceCollector:
       - `_prev_io`：每个块设备的读写扇区数，用于差分算磁盘 IO
     """
 
-    def __init__(self, device_cfg: dict, ssh_cfg: dict):
+    def __init__(self, device_cfg: dict, ssh_cfg: dict,
+                 vllm_cfg: dict | None = None):
         self.device_cfg = device_cfg
         self.device_id = device_cfg["id"]
         self.alias = device_cfg["alias"]
         self.role = device_cfg.get("role", "worker")
         #: spark / host —— 决定 VRAM 口径（GB10 UMA vs 独显主机）
         self.kind = device_cfg.get("kind", "spark")
+        #: 服务 unit 由它派生（unit_pattern / service），不再写死 dspark-vllm
+        self.vllm_cfg = vllm_cfg or {}
         self.timeout = int(ssh_cfg.get("command_timeout", 90))
         self.connect_timeout = int(ssh_cfg.get("connect_timeout", 8))
         self.batch_mode = bool(ssh_cfg.get("batch_mode", True))
@@ -818,13 +885,22 @@ class DeviceCollector:
             self._prev_io_ts = now
         return storage
 
-    def collect(self) -> dict:
+    def collect(self, timeout: int | None = None) -> dict:
+        """采集一轮。
+
+        `timeout` 为本次调用的命令超时（由 _tick 按本轮剩余预算折算）。用参数
+        而不是临时改 `self.timeout`：上一轮卡住的 worker 可能还在跑，共享字段
+        被两个线程同时改写会互相覆盖，导致「该回收的超时没生效」。
+        """
         now = time.time()
-        res = ssh.run(self.device_cfg, build_probe(self.role), timeout=self.timeout,
+        res = ssh.run(self.device_cfg, build_probe(self.role, self.vllm_cfg),
+                      timeout=self.timeout if timeout is None else int(timeout),
                       connect_timeout=self.connect_timeout, batch_mode=self.batch_mode)
         if not res.ok and not res.stdout:
             return {"online": False,
-                    "error": (res.stderr or "").strip() or f"SSH 退出码 {res.returncode}"}
+                    "error": (res.stderr or "").strip() or f"SSH 退出码 {res.returncode}",
+                    # 供面板区分「本轮超时，重试中」与「真的连不上/认证失败」
+                    "error_kind": ssh.error_kind(res)}
 
         parsed = parse_probe(res.stdout, kind=self.kind)
 

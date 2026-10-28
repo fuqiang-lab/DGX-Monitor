@@ -278,9 +278,12 @@ stop() {
   if port_busy; then
     echo "!! 端口 ${PORT} 仍被占用："
     port_owner
-  else
-    echo "==> 停止完成（端口 ${PORT} 已释放）"
+    # 必须返回非 0：restart 紧接着要重新 bind，端口没释放就是失败。
+    # 旧实现无论成败都返回 0，于是 restart 会「报重启成功」但实际没起来。
+    return 1
   fi
+  echo "==> 停止完成（端口 ${PORT} 已释放）"
+  return 0
 }
 
 status() {
@@ -302,7 +305,13 @@ status() {
   fi
 }
 
-health() { status; }
+# 「启动探活」专用：必须做真实 HTTP 探活（见 start_background）。
+#
+# ⚠️ 这里**绝不能**写成 `health() { status; }`：status() 只负责「打印」，
+#    它恒返回 0，于是 start_background 的探活循环第一轮就成功，即使进程
+#    已经崩掉 / 端口从未监听也会报「已启动」。这正是 AGENTS.md 反复强调的
+#    「不能只看进程还在」。判定必须落在 healthy()（curl 拿 HTTP 状态码）。
+health() { healthy; }
 
 # 「当前是否在运行」的判定：PID 记录存活 **或** 端口被占用。
 # 只看 PID 文件会漏掉游离进程（PID 文件丢失但服务还在跑），
@@ -356,9 +365,19 @@ menu() {
 restart() {
   local pid="$(cat "$PIDFILE" 2>/dev/null || echo '')"
   echo "==> 重启实例 (旧 PID ${pid:-无})"
-  stop
-  sleep 1
+  if ! stop; then
+    echo "!! 端口未释放，重启中止（避免撞端口后误报已启动）。"
+    return 1
+  fi
   start_background
+}
+
+# status 的退出码契约（与 start.ps1 一致）：0=在运行，3=未运行。
+# 判定用 running_now（PID 存活 **或** 端口被占用），不能只看 PID 文件——
+# 游离进程（PID 文件丢失但服务还在跑）会被误判成「未运行」。
+status_action() {
+  status
+  if running_now; then return 0; else return 3; fi
 }
 
 CMD="${1:-menu}"
@@ -368,6 +387,6 @@ case "$CMD" in
   start-fg)      start_foreground ;;
   restart)       restart ;;
   stop)          stop ;;
-  status)        status ;;
+  status)        status_action ;;
   *) echo "用法: $0 [start-bg|start-fg|restart|stop|status]"; exit 1 ;;
 esac

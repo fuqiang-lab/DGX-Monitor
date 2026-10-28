@@ -5,8 +5,10 @@
  * sparkDash 化后首页不再使用 ECharts 图表卡片：id 改为语义开关，映射到
  * 设备详情面板 / vLLM 卡片里的手写 SVG sparkline：
  *   cpu→CPU 面板、gpu→GPU 面板、mem→RAM 与统一内存面板、disk→Storage 面板、
- *   gpupower→GPU 功耗、net→Network 面板、temp→CPU 温度、req/tokrate→vLLM 卡片。
- * 顺序即设置页勾选顺序；新增项需同时给 app.js 的 chartEnabled 调用点。
+ *   gpupower→GPU 功耗、net→Network 面板、temp→CPU 温度。
+ *   vLLM 请求数/Token 速率的显隐由 dashboard.vllm_metrics 控制（见下），
+ *   不再出现在这里——保留没有消费点的 id 会让设置开关「勾了没反应」。
+ * 顺序即设置页勾选顺序；新增项**必须**同时在 app.js 有 chartEnabled 调用点。
  */
 window.DASHBOARD_CHARTS = [
   { id: "cpu",      title: "CPU 使用率" },
@@ -15,9 +17,6 @@ window.DASHBOARD_CHARTS = [
   { id: "disk",     title: "硬盘使用率" },
   { id: "gpupower", title: "GPU 功耗" },
   { id: "net",      title: "fabric 网络吞吐（合计）" },
-  { id: "netall",   title: "有线 & WiFi 网络流量" },
-  { id: "req",      title: "vLLM 请求数" },
-  { id: "tokrate",  title: "Token 生成速率" },
   { id: "temp",     title: "设备温度（CPU / GPU）" },
 ];
 

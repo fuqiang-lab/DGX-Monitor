@@ -291,6 +291,25 @@ def test_parse_meminfo_missing():
     assert parse_meminfo("") == {"total_kb": 0, "available_kb": 0}
 
 
+def test_vram_sum_uses_all_processes_not_just_top5():
+    """显存求和必须在 Top5 截断**之前**完成。
+
+    回归背景：进程数 >5 时，旧代码先截断再求和，gpu.vram.used 与
+    unifiedMemory.gpuUsed 会系统性偏低（真机常驻 7~10 个 compute 进程）。
+    """
+    rows = "\n".join(f"{1000 + i}, proc{i}, {1000 * (i + 1)}" for i in range(7))
+    probe = SAMPLE_PROBE.replace(
+        "26707, VLLM::Worker_TP0, 98419\n8123, VLLM::EngineCore, 512", rows)
+    r = parse_probe(probe)
+    assert len(r["gpu"]["processes"]) == 5, "展示列表仍只保留 Top5"
+    full = sum(1000 * (i + 1) for i in range(7))
+    assert r["gpu"]["processVramMB"] == full
+    assert r["unifiedMemory"]["gpuUsed"] == full
+    # CPU 侧 = 系统用量 - **全量** GPU 占用（不能按 Top5 算）
+    assert r["unifiedMemory"]["used"] == r["unifiedMemory"]["gpuUsed"] + \
+        r["unifiedMemory"]["cpuUsed"]
+
+
 # ─── Storage ────────────────────────────────────────────────────────────
 
 def test_parse_storage_discovers_local_mounts():
@@ -426,12 +445,28 @@ def test_parse_probe_sudo_requires_password():
 
 def test_build_probe_head_vs_worker():
     head = build_probe("head")
-    assert "systemctl is-active dspark-vllm.service" in head
+    # 服务 unit 从配置派生（默认 dspark-*,dsv41*），不能写死 dspark-vllm.service
+    assert "systemctl list-units" in head
+    assert "dspark-.*" in head and "dsv41.*" in head
+    assert "dspark-vllm.service" not in head
     assert "roll-managed" not in head
     worker = build_probe("worker")
     assert "roll-managed" in worker
     assert "VLLM_ROLE=worker" in worker
     assert "systemctl is-active" not in worker
+
+
+def test_build_probe_uses_configured_unit():
+    """换引擎/改名后，探针必须跟着配置走（回归：SGLang 显示 inactive）。"""
+    probe = build_probe("head", {"unit_pattern": "dsv41*", "service": "dsv41.service"})
+    assert "dsv41.*" in probe
+    assert "dsv41\\.service" in probe
+    assert "dspark-.*" not in probe
+
+    # 显式 service 与通配都要覆盖（通配可能还没列出来，service 是兜底）
+    both = build_probe("head", {"unit_pattern": "dspark-*",
+                                "service": "dsv41.service"})
+    assert "dspark-.*" in both and "dsv41\\.service" in both
 
 
 def test_build_probe_contains_sparkdash_queries():
@@ -451,8 +486,8 @@ def test_build_probe_contains_sparkdash_queries():
 
 
 def test_build_probe_escapes_sudo_discovery():
-    # sudo 探测失败不能让整次采集挂掉
-    assert "grep -q 'dspark-vllm'" in build_probe("head")
+    # sudo 探测失败不能让整次采集挂掉；且不能只认某个具体 unit 名
+    assert "grep -q 'systemctl'" in build_probe("head")
 
 
 def test_build_probe_injects_hwmon_allowlist():

@@ -39,7 +39,8 @@ import time
 import urllib.request
 import urllib.error
 
-# 默认板子 HTTP 地址（mDNS 域名，勿改 IP）
+# 建议的板子 HTTP 地址（mDNS 域名，勿改成 IP）。仅作配置提示：
+# 未在 config.json 显式填写 fanboard.base_url 就不会去连（见 base_url property）。
 DEFAULT_BASE_URL = "http://fanboard-cdb4.local"
 
 # 风速合法区间（百分比）
@@ -160,18 +161,26 @@ class FanboardReporter:
         self.cfg = cfg
         self.state = state
         self._fan_state_cache = {}
+        #: 缓存时间戳 + 有效期：fan_state() 优先读缓存，避免每个前端轮询都打板子
+        self._fan_state_at = 0.0
+        self._fan_state_ttl = 15.0
         # 防止非阻塞轮询与前一次拉取重叠（板子响应慢时可能耗时数秒）
         self._fetch_lock = threading.Lock()
 
     # ---- 配置读取 ----
     @property
     def enabled(self) -> bool:
-        return bool((self.cfg.get("fanboard") or {}).get("enabled", True))
+        # 默认 **False**：绝大多数部署没有 FanBoard 板子。以前默认 True + 默认
+        # base_url，会让每台机器都每 3s 发起一次（可能阻塞数秒的 mDNS）请求，
+        # 白白拖慢采集、日志里还全是连接失败。必须显式 opt-in。
+        return bool((self.cfg.get("fanboard") or {}).get("enabled", False))
 
     @property
     def base_url(self) -> str:
-        v = (self.cfg.get("fanboard") or {}).get("base_url", DEFAULT_BASE_URL)
-        return (v or "").strip().rstrip("/") or DEFAULT_BASE_URL
+        # 不设默认地址：未配置即视为「没接板子」，调用方靠 falsy 跳过。
+        # 默认值只用于 UI 提示（见 static 里的说明文案）。
+        v = (self.cfg.get("fanboard") or {}).get("base_url", "")
+        return (v or "").strip().rstrip("/")
 
     @property
     def fan_id(self) -> str:
@@ -313,6 +322,7 @@ class FanboardReporter:
         if st != 200:
             raise FanboardError(f"FanBoard 实时状态读取失败 (HTTP {st})")
         self._fan_state_cache = obj
+        self._fan_state_at = time.time()
         return obj
 
     def poll_fetch_nonblocking(self) -> None:
@@ -334,22 +344,38 @@ class FanboardReporter:
         threading.Thread(target=_run, daemon=True).start()
 
     def fan_state(self) -> dict:
-        """返回当前风扇运行状态（板子实测为准,失败回退内存记录）。"""
-        if not self.enabled:
+        """返回当前风扇运行状态（优先用缓存,必要时才同步读板子）。
+
+        ⚠️ 必须优先用 `_fan_state_cache`：前端每个轮询周期都会调这个接口，
+        旧实现每次都同步 `fetch_realtime()`（板子慢时数秒、掉线时等到 timeout），
+        等于把采集线程绑在板子上。采集循环已通过 `poll_fetch_nonblocking()`
+        每 poll_interval_s 后台刷新缓存，这里只在缓存过期/为空时才同步补一次。
+        """
+        if not self.enabled or not self.base_url:
             return {"mode": "unknown", "speed": None, "manual_speed": None,
                     "commandable": False}
-        try:
-            rt = self.fetch_realtime()
-        except FanboardError:
-            rt = {}
+        rt = self._fan_state_cache
+        age = time.time() - self._fan_state_at
+        if not rt or age > self._fan_state_ttl:
+            try:
+                rt = self.fetch_realtime()
+            except FanboardError:
+                rt = self._fan_state_cache or {}
         fans = rt.get("fans") or []
         # fan_id 形如 "fan1" / "1"，板子 fans[] 的 fan 字段是数字
-        fid_int = -1
         try:
             fid_int = int(self.fan_id.replace("fan", "") or -1)
-        except ValueError:
+        except (AttributeError, ValueError):
             fid_int = -1
-        target = next((f for f in fans if int(f.get("fan", -1)) == fid_int), None)
+
+        def _fan_no(f) -> int:
+            """板子给的 fan 字段不保证是数字（可能是 "fan1"/None）→ 解析失败当 -1。"""
+            try:
+                return int(f.get("fan", -1))
+            except (TypeError, ValueError):
+                return -1
+
+        target = next((f for f in fans if _fan_no(f) == fid_int), None)
         if target is not None:
             return {
                 "mode": target.get("mode", "unknown"),

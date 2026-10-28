@@ -199,7 +199,13 @@ class SQLiteStore:
     def series(self, device_id: str, metric: str,
                start_ts: int | None = None, end_ts: int | None = None,
                limit: int = 100000) -> list[list[float]]:
-        """按时间范围查询，返回 [[ts, value], ...]（ts 为秒）。"""
+        """按时间范围查询，返回 [[ts, value], ...]（ts 为秒）。
+
+        limit 截断的是**最近**的 N 个点，不是最早的 N 个：直接
+        `ORDER BY ts ASC LIMIT n` 在数据量超过 n 时只会返回最老的一段，
+        面板/导出看到的是「很久以前」的数据（历史页默认 100000 点时更容易
+        在长保留期的库上踩到）。先按 ts DESC 取 n 条，再按 ASC 排回来。
+        """
         sql = "SELECT ts, value FROM metrics WHERE device_id=? AND metric=?"
         args: list = [device_id, metric]
         if start_ts is not None:
@@ -208,7 +214,8 @@ class SQLiteStore:
         if end_ts is not None:
             sql += " AND ts <= ?"
             args.append(int(end_ts) * 1000)
-        sql += " ORDER BY ts ASC LIMIT ?"
+        sql = (f"SELECT ts, value FROM ({sql} ORDER BY ts DESC LIMIT ?) "
+               "ORDER BY ts ASC")
         args.append(int(limit))
         with self._lock:
             rows = self._conn.execute(sql, args).fetchall()
@@ -238,3 +245,11 @@ class SQLiteStore:
         with self._lock:
             self._conn.execute("DELETE FROM metrics")
             self._conn.commit()
+
+    def close(self) -> None:
+        """关闭底层连接（热应用切换 db_path / 进程退出时调用）。"""
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001 - 已关闭/已损坏都不影响退出
+                pass
