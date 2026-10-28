@@ -127,6 +127,84 @@ header h1 { font-size: var(--fs-xl); }
 .header-right { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .muted { color: var(--muted); }
 
+/* ─── 设备状态报警横幅（页面上方 sticky）─────────────────────────────────
+   颜色只消费主题令牌：critical/warn/info/ok 四档，切换主题自动跟随。
+   横幅只由 app.js renderAlerts() 渲染，阈值判定在后端（dgx_monitor/alerts.py）。 */
+.hidden { display: none !important; }
+.alert-banner {
+  position: sticky; top: 0; z-index: 40;
+  margin-bottom: var(--gap);
+  padding: var(--pad-sm) var(--pad);
+  border: 1px solid var(--warn); border-left: 4px solid var(--warn);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warn) 12%, var(--panel));
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(6px);
+}
+.alert-banner.is-critical {
+  border-color: var(--danger); border-left-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 13%, var(--panel));
+}
+.alert-banner.is-warn {
+  border-color: var(--warn); border-left-color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, var(--panel));
+}
+.alert-banner.is-info {
+  border-color: var(--accent); border-left-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+}
+.alert-banner.is-ok {
+  border-color: var(--ok); border-left-color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 10%, var(--panel));
+}
+.alert-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.alert-icon { font-size: 16px; line-height: 1; }
+.alert-summary { flex: 1 1 auto; min-width: 0; font-weight: 600; }
+.alert-toggle { margin-left: auto; }
+.alert-list { list-style: none; display: grid; gap: 6px; margin-top: 8px; }
+.alert-list.is-collapsed { display: none; }
+.alert-row {
+  display: flex; align-items: flex-start; gap: 8px; cursor: pointer;
+  padding: 6px 8px; border: 1px solid transparent;
+  border-radius: var(--radius-sm); background: var(--panel-2);
+}
+.alert-row:hover { border-color: var(--border); }
+.alert-row.is-critical { border-left: 3px solid var(--danger); }
+.alert-row.is-warn     { border-left: 3px solid var(--warn); }
+.alert-row.is-info     { border-left: 3px solid var(--accent); }
+.alert-row.is-resolved { border-left: 3px solid var(--ok); opacity: .72; }
+.alert-sev {
+  flex: 0 0 auto; padding: 1px 8px; border-radius: 999px;
+  font-size: var(--fs-sm); font-weight: 600; white-space: nowrap;
+  color: var(--warn); background: color-mix(in srgb, var(--warn) 20%, transparent);
+}
+.alert-row.is-critical .alert-sev {
+  color: var(--danger); background: color-mix(in srgb, var(--danger) 20%, transparent);
+}
+.alert-row.is-info .alert-sev {
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.alert-row.is-resolved .alert-sev {
+  color: var(--ok); background: color-mix(in srgb, var(--ok) 20%, transparent);
+}
+.alert-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.alert-title {
+  font-size: var(--fs-sm); font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.alert-detail {
+  font-size: var(--fs-sm); color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.alert-meta { flex: 0 0 auto; font-size: var(--fs-sm); color: var(--muted); white-space: nowrap; }
+.alert-dismiss {
+  appearance: none; border: 0; background: transparent; color: var(--muted);
+  cursor: pointer; font-size: 16px; line-height: 1; padding: 0 2px;
+  border-radius: 4px;
+}
+.alert-dismiss:hover { color: var(--text); background: var(--track); }
+@media (max-width: 700px) { .alert-meta { display: none; } }
+
 /* ─── chip：角色 / 状态小标签 ─────────────────────────────────────────── */
 .chip {
   display: inline-flex; align-items: center; gap: 4px;

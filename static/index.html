@@ -30,6 +30,10 @@
   </div>
 </header>
 
+<!-- 设备状态报警横幅（页面上方，sticky）：降频 / OOM / 网络故障 / 硬件故障等。
+     内容与阈值判定全部来自后端 /api/overview 的 alerts，前端只负责渲染。 -->
+<div id="alert-banner" class="alert-banner hidden" role="alert" aria-live="polite"></div>
+
 <!-- 置顶：推理服务监控卡片（原在中下方，上移以便一进页即看到服务状态）
      标题里的引擎名由 app.js 按实际探测结果填入 #svc-engine-title -->
 <!-- 状态卡片（data-vmetric 与 charts.js 的 VLLM_METRICS.id 对应，设置页可勾选显隐）

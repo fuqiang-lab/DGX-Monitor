@@ -15,6 +15,7 @@ from .collector import DeviceCollector
 from .store import MetricsStore, SQLiteStore
 from .control import TaskManager
 from .fanboard import FanboardReporter
+from .alerts import AlertTracker
 
 
 class Runtime:
@@ -28,6 +29,9 @@ class Runtime:
             retention_days=cfg.get("storage", {}).get("retention_days", 0),
         )
         self.tasks = TaskManager()
+        # 告警生命周期跨轮次维护；热重载时**保留**（见 reload），否则保存一次配置
+        # 就会把「已持续 20 分钟」的告警重置成刚出现。
+        self.alerts = AlertTracker()
         self.cfg_path = None
         self._ssb = None
         self.collectors = self._init_collectors(cfg)
@@ -60,6 +64,11 @@ class Runtime:
                 for d in cfg.get("devices", [])
             },
             "vllm": {"reachable": False, "error": "尚未采集"},
+            # 报警快照由 _tick 末尾写入；初值给空集合，保证首屏 /api/overview
+            # 结构稳定（前端不必做 undefined 判断）。
+            "alerts": {"active": [], "resolved": [],
+                       "counts": {"critical": 0, "warn": 0, "info": 0, "total": 0},
+                       "updated": 0},
             "started": time.time(),
         }
 
@@ -93,8 +102,9 @@ class Runtime:
     def reload(self, new_cfg: dict) -> None:
         """热应用新配置：重建 state/collectors，generation+1。
 
-        刻意**保留** `self.tasks` 与 `self.persist` 连接：热应用不该让正在跑/
-        刚失败的任务记录凭空消失，也不该在每次保存时泄漏一个 SQLite 连接。
+        刻意**保留** `self.tasks`、`self.persist` 与 `self.alerts`：热应用不该让
+        正在跑/刚失败的任务记录凭空消失，不该在每次保存时泄漏一个 SQLite 连接，
+        也不该把「已持续 N 分钟的告警」重置成刚出现。
         旧实现是 `set_runtime(Runtime(new_cfg))`，两者都会发生（见 app.py 的
         api_config_save 注释），现已改为调用本方法。
         """

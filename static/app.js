@@ -379,6 +379,9 @@ function gpuPanel(d) {
   chips.push(chip(thr.active ? ("降频 · " + thr.reason) : "频率正常",
     thr.active ? "is-danger" : "is-ok"));
   if (st.nvErrNoMemory) chips.push(chip("NV_ERR_NO_MEMORY " + st.nvErrNoMemory, "is-warn"));
+  if (st.nvErrDelta) chips.push(chip("本轮 NV_ERR +" + st.nvErrDelta, "is-danger"));
+  const hwst = st.hardware || {};
+  if (hwst.xidDelta) chips.push(chip("GPU Xid +" + hwst.xidDelta, "is-danger"));
 
   const p = buildPanel("🎮", "GPU", gpu.name || "", chips);
   // 紧凑布局：利用率/显存并排一行，KV 明细两列网格，不再纵向堆大块
@@ -448,7 +451,8 @@ function unifiedPanel(d) {
   const cpuPct = total ? (u.cpuUsed / total * 100) : 0;
   const p = buildPanel("🔗", "统一内存（UMA）", total ? fmtMB(total) + " 共享池" : "",
     [chip("OOM 风险 " + ({ low: "低", medium: "中", high: "高" }[u.oomRisk] || u.oomRisk || "-"),
-      u.oomRisk === "high" ? "is-danger" : u.oomRisk === "medium" ? "is-warn" : "is-ok")]);
+      u.oomRisk === "high" ? "is-danger" : u.oomRisk === "medium" ? "is-warn" : "is-ok")]
+      .concat(u.oomKillDelta ? [chip("本轮 OOM 杀进程 +" + u.oomKillDelta, "is-danger")] : []));
   const m = el("div", "metric");
   m.appendChild(el("label", null, "已用 " + fmtMB(u.used) + " / " + fmtMB(total)));
   m.appendChild(el("span", null, (u.percentage != null ? u.percentage : 0) + "%"));
@@ -853,6 +857,158 @@ function renderTasks(tasks) {
   });
 }
 
+/* ---------- 设备状态报警横幅 ----------
+ * 告警判定与阈值全部在后端（dgx_monitor/alerts.py），这里只渲染 active /
+ * resolved。dismiss 用 sessionStorage 记住「已忽略」的条目：标识里带
+ * firstSeen / resolvedAt，所以同一条告警恢复后再次出现会重新展示，
+ * 不会因为一次关闭就永久静音。
+ */
+const ALERT_DISMISS_KEY = "dgxm.alert.dismiss";
+let alertCollapsed = false;
+const ALERT_SEV = {
+  critical: { label: "严重", icon: "🚨", cls: "is-critical" },
+  warn:     { label: "注意", icon: "⚠", cls: "is-warn" },
+  info:     { label: "提示", icon: "ℹ", cls: "is-info" },
+};
+const BASE_TITLE = "DGX Spark 集群监控仪表盘";
+
+function alertIdentity(a) {
+  return (a.key || a.title || "") + "|"
+    + (a.resolved ? "r" + (a.resolvedAt || 0) : (a.firstSeen || 0));
+}
+function loadAlertDismissed() {
+  try { return JSON.parse(sessionStorage.getItem(ALERT_DISMISS_KEY) || "{}") || {}; }
+  catch (e) { return {}; }
+}
+function saveAlertDismissed(map) {
+  try { sessionStorage.setItem(ALERT_DISMISS_KEY, JSON.stringify(map)); }
+  catch (e) { /* 隐私模式忽略 */ }
+}
+function fmtElapsed(sec) {
+  sec = Math.max(0, Math.round(Number(sec) || 0));
+  if (sec < 60) return sec + " 秒";
+  if (sec < 3600) return Math.floor(sec / 60) + " 分 " + (sec % 60) + " 秒";
+  return Math.floor(sec / 3600) + " 小时 " + Math.floor((sec % 3600) / 60) + " 分";
+}
+function fmtClock(ts) {
+  if (!ts) return "-";
+  return new Date(ts * 1000).toLocaleTimeString();
+}
+function alertRow(a, now, payload) {
+  const sev = ALERT_SEV[a.severity] || ALERT_SEV.warn;
+  const li = el("li", "alert-row " + (a.resolved ? "is-resolved" : sev.cls));
+  li.dataset.device = a.deviceId || "";
+  li.appendChild(el("span", "alert-sev", a.resolved ? "已恢复" : sev.label));
+
+  const main = el("span", "alert-main");
+  main.appendChild(el("span", "alert-title",
+    (a.resolved ? "✅ " : "") + (a.title || "告警")));
+  const detail = [a.device || a.deviceId, a.detail].filter(Boolean).join(" · ");
+  main.appendChild(el("span", "alert-detail", detail || " "));
+  li.appendChild(main);
+
+  li.appendChild(el("span", "alert-meta", a.resolved
+    ? "已恢复于 " + fmtClock(a.resolvedAt)
+    : "已持续 " + fmtElapsed(now - (a.firstSeen || now))));
+
+  const x = el("button", "alert-dismiss", "×");
+  x.title = "本次会话内不再提示该告警";
+  x.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const map = loadAlertDismissed();
+    map[alertIdentity(a)] = 1;
+    saveAlertDismissed(map);
+    renderAlerts(payload);
+  });
+  li.appendChild(x);
+
+  if (a.deviceId) {
+    li.title = "点击查看 " + (a.device || a.deviceId) + " 的设备详情";
+    li.addEventListener("click", () => {
+      selectedId = a.deviceId;
+      renderAll();
+      // 详情区才是告警对应的指标位置（GPU 温度 / 统一内存 / 网卡）；
+      // overview-panel 只更新卡片选中态，滚过去仍要再往下找。
+      const panel = $("detail-panel");
+      if (panel) panel.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+  return li;
+}
+
+function renderAlerts(payload) {
+  const box = $("alert-banner");
+  if (!box) return;
+  const now = Date.now() / 1000;
+  const active = ((payload && payload.active) || []).slice().sort((a, b) => {
+    const rank = (x) => x.severity === "critical" ? 0 : x.severity === "warn" ? 1 : 2;
+    return rank(a) - rank(b) || (a.firstSeen || 0) - (b.firstSeen || 0);
+  });
+  const resolved = ((payload && payload.resolved) || []).slice()
+    .sort((a, b) => (b.resolvedAt || 0) - (a.resolvedAt || 0));
+
+  const dismissed = loadAlertDismissed();
+  const visibleActive = active.filter((a) => !dismissed[alertIdentity(a)]);
+  const visibleResolved = resolved.filter((a) => !dismissed[alertIdentity(a)]);
+
+  // 只保留当前仍存在的 dismiss 记录，避免 sessionStorage 随告警历史无限增长
+  const keep = {};
+  active.concat(resolved).forEach((a) => {
+    const id = alertIdentity(a);
+    if (dismissed[id]) keep[id] = 1;
+  });
+  if (JSON.stringify(keep) !== JSON.stringify(dismissed)) saveAlertDismissed(keep);
+
+  const nCrit = visibleActive.filter((a) => a.severity === "critical").length;
+  const nWarn = visibleActive.filter((a) => a.severity === "warn").length;
+  const total = visibleActive.length;
+
+  // 标签页标题也带上告警数：后台标签页看不到横幅，标题是唯一的提示。
+  document.title = (nCrit ? "🚨 " : total ? "⚠ " : "")
+    + (total ? total + " 条告警 · " : "") + BASE_TITLE;
+
+  if (!total && !visibleResolved.length) {
+    box.classList.add("hidden");
+    box.textContent = "";
+    return;
+  }
+
+  const level = nCrit ? "critical" : total ? (nWarn ? "warn" : "info") : "ok";
+  box.className = "alert-banner is-" + level;
+  box.textContent = "";
+
+  const head = el("div", "alert-head");
+  head.appendChild(el("span", "alert-icon",
+    nCrit ? "🚨" : total ? "⚠" : "✅"));
+  const parts = [];
+  if (nCrit) parts.push(nCrit + " 条严重告警");
+  if (nWarn) parts.push(nWarn + " 条注意");
+  const other = total - nCrit - nWarn;
+  if (other > 0) parts.push(other + " 条提示");
+  if (!total) parts.push("最近告警均已恢复");
+  if (visibleResolved.length) parts.push(visibleResolved.length + " 条已恢复");
+  const summary = el("span", "alert-summary", parts.join(" · "));
+  summary.title = "告警由后端按采集指标判定；点击条目可跳转到对应设备";
+  head.appendChild(summary);
+
+  if (total + visibleResolved.length > 1) {
+    const toggle = el("button", "alert-toggle btn link-like",
+      alertCollapsed ? "展开" : "收起");
+    toggle.addEventListener("click", () => {
+      alertCollapsed = !alertCollapsed;
+      renderAlerts(payload);
+    });
+    head.appendChild(toggle);
+  }
+  box.appendChild(head);
+
+  const list = el("ul", "alert-list" + (alertCollapsed ? " is-collapsed" : ""));
+  visibleActive.forEach((a) => list.appendChild(alertRow(a, now, payload)));
+  visibleResolved.forEach((a) => list.appendChild(alertRow(a, now, payload)));
+  box.appendChild(list);
+  box.classList.remove("hidden");
+}
+
 /* ---------- 数据获取 ---------- */
 async function fetchJson(url) {
   try {
@@ -890,6 +1046,7 @@ async function poll() {
     renderAll();
     renderVllm(data.vllm);
     renderTasks(data.tasks);
+    renderAlerts(data.alerts);
     refreshFanState();
     // 模型/服务目录低频刷新（每 12 轮 ≈ 60s，7-8 条轻量只读 SSH）
     window.__svcPollN = (window.__svcPollN || 0) + 1;

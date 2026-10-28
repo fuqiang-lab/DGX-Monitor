@@ -7,6 +7,7 @@
 | 类别 | 内容 |
 |---|---|
 | 设备监控 | CPU/内存、GPU（温度/利用率/功耗/显存）、磁盘、网络速率（fabric 200GbE + WiFi）、硬件温度卡（CPU/GPU/SSD/网卡/WiFi，超阈值标红）、全量进程页（按设备动态分列，支持按 CPU/MEM 排序） |
+| 设备告警 | 页面顶部 sticky 横幅（标签页标题同步提示）：GPU 降频（温度/硬件保护/功耗墙）、OOM（NV_ERR_NO_MEMORY / 内核 OOM killer）、网络故障（默认路由/主网卡链路/IP）、硬件错误（Xid）、温度/内存/磁盘越限、设备离线；持续时长与「已恢复」状态由后端维护，阈值可在 `alerts` 配置 |
 | vLLM 监控 | `/health` 状态、版本、运行/等待请求数、prompt tokens 累计、生成/输入(prefill)速率、KV 占用、Prefix 缓存命中率、TTFT/E2E 延迟、容器状态、实时日志 |
 | 实时图表 | CPU/GPU 利用率、内存/硬盘使用率、GPU 功耗、fabric 与有线/WiFi 网络吞吐、设备温度、服务请求数与 **Token 生成速率**（tok/s）等曲线；设置页可勾选仪表盘显示哪些图表 |
 | 历史数据 | `/history` 页查询持久化指标（SQLite），设备/指标**均可多选**并按逗号分隔导出 CSV（多选作用于导出，查询取第一项）；`limit` 按每个「设备 × 指标」组合分别生效 |
@@ -140,6 +141,7 @@ docker compose ps               # 状态（含 HEALTHCHECK）
 > 曾经因此积到 **2.5GB / 3258 万行**。生产部署请显式设一个天数，
 > 或用 `python scripts/clean-metrics-db.py` 定期清理（含 `VACUUM` 回收空间）。
 | `dashboard.charts` | 仪表盘显示的图表 id 列表（缺省全部）。在设置页「📊 图表显示」勾选，保存后立即生效 |
+| `alerts` | 报警阈值（可选）：`enabled`（默认 true）、`gpu_temp_warn`/`gpu_temp_critical`（默认 85/90）、`cpu_temp_warn`/`cpu_temp_critical`（85/90）、`mem_warn`/`mem_critical`（97/99）、`disk_warn`/`disk_critical`（90/95）、`resolved_keep_s`（已恢复告警在横幅保留秒数，默认 180）。`warn` 必须小于 `critical` |
 | `devices[i]` | 每台设备（**可配置任意数量**）：`id`/`name`/`role`(head/worker)/`host`(IP)/`port`/`user`/`password`（留空=密钥免密）/`alias`(免密回退别名) |
 | `fanboard` | FanBoard 上报与控制（可选）：`enabled`/`base_url`(板子 HTTP 地址，默认 `http://fanboard-cdb4.local`)/`fan_id`(实际风扇，默认 fan1)/`timeout`/`poll_interval_s`/`device_map`(A/B 映射)/`thermal_defaults`(调速默认载荷) |
 | `vllm.api_base` | 推理服务 API 地址（head 机局域网 IP）；运行中模型的档案（id/root/上下文长度）实时取自 `/v1/models` |
@@ -296,6 +298,34 @@ FanBoard 板子已连入局域网，自带 **HTTP API**（无鉴权），基础�
 > ⚠️ **注意**：板子的 mDNS 域名只能在能解析 `.local`（mDNS）的环境访问。
 > 若 dgx-monitor 与板子不同网段/无法解析，可用 `base_url` 配成板子实际 IP
 > （如 `http://192.168.0.101`）；本项目按需求默认用域名 `http://fanboard-cdb4.local`。
+
+## 设备状态报警
+
+告警判定集中在 `dgx_monitor/alerts.py`，前端只把 `/api/overview` 的 `alerts`
+渲染成页面顶部横幅（`renderAlerts()`）。覆盖：
+
+| 类别 | 触发条件 | 级别 |
+|---|---|---|
+| GPU 降频 | `clocks_throttle_reasons`：温度 / 硬件保护 → 严重；功耗墙 → 注意 | critical / warn |
+| 温度 | GPU / CPU ≥ `*_temp_warn`（默认 85°C）→ 注意；≥ `*_temp_critical`（90°C）→ 严重 | warn / critical |
+| OOM | `NV_ERR_NO_MEMORY` 或内核 OOM killer 计数**本轮新增** > 0 | critical |
+| 内存 | 统一内存 / RAM ≥ `mem_warn`（97%）→ 注意；≥ `mem_critical`（99%）→ 严重 | warn / critical |
+| 磁盘 | 任一挂载点 ≥ `disk_warn`（90%）→ 注意；≥ `disk_critical`（95%）→ 严重 | warn / critical |
+| 网络 | 默认路由缺失、主网卡 `operstate=down`、主网卡无 IPv4 | warn / critical |
+| 硬件 | 内核 Xid / Hardware Error / mce 计数本轮新增 > 0 | critical |
+| 离线 | 连续 2 轮采集失败；认证/配置错误立即告警 | critical |
+
+几个刻意的口径：
+
+- **单轮超时不告警**：与设备卡片的「⏱ 重试中」一致，mDNS/链路抖动一次就弹
+  横幅会让告警失去意义；连续 2 轮失败（`status.state == "offline"`）才报。
+- **OOM / Xid 看增量**：内核计数自开机以来累计，直接拿累计值告警会让一次历史
+  事件永远挂着横幅；`DeviceCollector` 负责差分，首次采样只建基线。
+- **内存阈值贴合 DGX Spark**：统一内存就是显存，权重常驻后 95~96% 是常态，
+  所以 97% 才提示，不按通用 Linux 的 90%。
+- 横幅上的「×」只静音**本次会话**中的该条告警；同一条告警恢复后再次出现会
+  重新展示（标识里带 `firstSeen` / `resolvedAt`）。已恢复条目保留
+  `resolved_keep_s` 秒后自动消失。
 
 ## 性能与容量
 

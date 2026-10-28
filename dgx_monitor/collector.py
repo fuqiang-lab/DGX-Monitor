@@ -48,12 +48,25 @@ _VIRTUAL_IFACE_PREFIXES = (
     "lo", "docker", "br-", "veth", "virbr", "zt", "tun", "wg", "tailscale",
 )
 
-#: journalctl 统计内核 NV_ERR_NO_MEMORY（显存分配失败）次数。
-#: grep -c 无匹配时退出码为 1，必须 `|| true` 兜底，否则整次采集被判失败。
-NVERR_CMD = (
-    "journalctl -k --no-pager -q --grep=NV_ERR_NO_MEMORY 2>/dev/null "
-    "| grep -c NV_ERR_NO_MEMORY || true"
+#: journalctl 一次性统计三类内核异常，供报警使用：
+#:   nverr = NV_ERR_NO_MEMORY（GPU 显存分配失败）
+#:   oom   = oom-kill / Out of memory（内核 OOM killer 杀进程）
+#:   xid   = NVRM: Xid / Hardware Error / mce:（GPU/硬件故障）
+#: 合并成**一次** journalctl 扫描：--grep 由 journald 过滤，比跑三遍快得多。
+#: awk 始终输出 0 值，grep 无匹配退出码为 1 的问题也就不存在了；末尾仍加
+#: `|| true`，避免 journalctl 无权限时把整次采集判失败。
+KLOG_CMD = (
+    "journalctl -k --no-pager -q "
+    "--grep='NV_ERR_NO_MEMORY|oom-kill|Out of memory|NVRM: Xid|Hardware Error|mce:' "
+    "2>/dev/null | awk '/NV_ERR_NO_MEMORY/{n++} "
+    "/oom-kill|Out of memory/{o++} "
+    "/NVRM: Xid|Hardware Error|mce:/{x++} "
+    "END{print \"nverr=\" n+0 \" oom=\" o+0 \" xid=\" x+0}' || true"
 )
+
+#: 兼容旧名：PROBE_TEMPLATE 的占位符仍是 __NVERR_CMD__（tests/test_smoke.py
+#: 会检查占位符残留），避免为了改名再动一遍脚本契约。
+NVERR_CMD = KLOG_CMD
 
 PROBE_TEMPLATE = r"""
 echo "===SYS==="
@@ -752,11 +765,28 @@ def parse_probe(text: str, kind: str = "spark") -> dict:
     disk_chunks = _chunks(_section(text, "DISK", "NVERR"))
     result["storage"] = parse_storage(disk_chunks[0] if disk_chunks else "")
 
-    # ── NV_ERR_NO_MEMORY ──────────────────────────────────────────────
+    # ── 内核异常计数（NV_ERR_NO_MEMORY / OOM / Xid）────────────────────
+    # 新格式是一行 `nverr=7 oom=0 xid=0`；旧版探针只有一行裸数字（仅 NV_ERR），
+    # 这里做向后兼容，避免旧采集脚本/测试样本解析失败。
     nverr_text = _section(text, "NVERR", "HARDWARE").strip()
     nverr_lines = [l for l in nverr_text.splitlines() if l.strip()]
-    result["_nv_err"] = max(0, _int(nverr_lines[-1]) or 0) if nverr_lines else 0
+    klog: dict[str, int] = {}
+    if nverr_lines:
+        for token in nverr_lines[-1].split():
+            if "=" not in token:
+                continue
+            k, _, v = token.partition("=")
+            klog[k.strip()] = max(0, _int(v) or 0)
+    if "nverr" in klog:
+        result["_nv_err"] = klog["nverr"]
+    else:
+        result["_nv_err"] = max(0, _int(nverr_lines[-1]) or 0) if nverr_lines else 0
     result["gpu"]["nvErrNoMemory"] = result["_nv_err"]
+    result["gpu"]["nvErrNoMemoryDelta"] = 0
+    result["unifiedMemory"]["oomKills"] = klog.get("oom", 0)
+    result["unifiedMemory"]["oomKillsDelta"] = 0
+    result["hardware"]["xidErrors"] = klog.get("xid", 0)
+    result["hardware"]["xidErrorsDelta"] = 0
 
     # ── HARDWARE：全量热区与风扇（dgx-monitor 原有能力，保留）─────────
     for line in _section(text, "HARDWARE", "SVC").splitlines():
@@ -860,6 +890,7 @@ class DeviceCollector:
         self._prev_io: dict[str, tuple[int, int]] = {}
         self._prev_io_ts: float = 0.0
         self._cpu_stat: dict | None = None
+        self._prev_klog: dict[str, int] = {}
         self._raw_net = False  # 兼容旧测试/外部调用
 
     # ── 差分辅助 ──────────────────────────────────────────────────────
@@ -903,6 +934,18 @@ class DeviceCollector:
                     "error_kind": ssh.error_kind(res)}
 
         parsed = parse_probe(res.stdout, kind=self.kind)
+
+        # 内核异常计数（NV_ERR / OOM / Xid）是**自开机以来的累计值**。报警只关心
+        # 「本轮新增」，否则一次历史 OOM 会让横幅永远挂着。首次采样只建基线，
+        # 不把开机前的旧错误当成刚发生（增量 0）。
+        for section_name, key in (("gpu", "nvErrNoMemory"),
+                                  ("unifiedMemory", "oomKills"),
+                                  ("hardware", "xidErrors")):
+            section = parsed.get(section_name) or {}
+            cur = max(0, _int(section.get(key)) or 0)
+            prev = self._prev_klog.get(key)
+            section[key + "Delta"] = 0 if prev is None else max(0, cur - prev)
+            self._prev_klog[key] = cur
 
         # CPU 使用率差分（跨采样状态）
         stat = parsed.pop("_cpu_stat", None)

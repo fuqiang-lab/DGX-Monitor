@@ -38,7 +38,7 @@ Flask dashboard that monitors a DGX Spark cluster over SSH (paramiko) plus a Dee
 ## Tests
 
 ```powershell
-python -m pytest tests/          # 325 tests, all offline — no SSH/network needed
+python -m pytest tests/          # 338 tests, all offline — no SSH/network needed
 ```
 
 - Every fixture builds a temp `config.json` and calls `app_mod.create_app(path, start_loop=False)` so the background collect thread never starts; teardown resets the process-global runtime with `app_mod.set_runtime(None)`.
@@ -143,6 +143,37 @@ python -m pytest tests/          # 325 tests, all offline — no SSH/network nee
    黄条 `.overview-card.is-slow` + 「⏱ 本轮采集超时，正在重试」 vs 灰红
    `.is-offline` + 按 `errorKind` 分流的「认证失败 / 无法连接 / 配置错误」。
    **别再让前端自己判断 `error` 字符串**——分类只在后端做一次。
+
+## 设备状态报警（改动前务必对照）
+
+面板顶部横幅的告警（降频 / OOM / 网络 / 硬件 / 离线）**判定只在后端**：
+`dgx_monitor/alerts.py` 的 `evaluate()` 出条件，`AlertTracker` 维护
+`firstSeen` / `count` / `resolved`，`_tick` 末尾写入 `state["alerts"]`，
+`/api/overview` 原样透出，`app.js renderAlerts()` 只做渲染。**别再让前端
+自己解析阈值**——否则阈值会在 app.js / settings.js 各写一份并漂移。
+
+- 阈值在 `config.json` 的 `alerts` 段（可选，缺省见 `DEFAULT_ALERTS`）。
+  `warn` 必须小于 `critical`，`_validate_cfg` 会在保存时挡住反了的配置。
+  内存默认 97/99（不是通用 Linux 的 90）：统一内存 = 显存，权重常驻后
+  95~96% 是设计常态，和 `_device_status` 的档位口径保持一致。
+- **单轮超时不告警**：`evaluate()` 只认 `status.state == "offline"`
+  （连续失败 ≥ `OFFLINE_AFTER_FAILURES`，或认证/配置类立即离线）。
+  `state=timeout` 只由卡片黄条提示。改动这里前先看「采集超时 ≠ 设备离线」。
+- **OOM / Xid 看本轮增量**：内核计数（NV_ERR_NO_MEMORY / oom-kill / NVRM Xid）
+  是自开机累计值，`DeviceCollector` 用 `_prev_klog` 差分，首次采样只建基线
+  （`*Delta = 0`）。直接拿累计值告警会让一次历史 OOM 永远挂横幅。
+- 探针里 `===NVERR===` 段现在是**一行** `nverr=N oom=N xid=N`（一次
+  `journalctl --grep` 扫描，见 `KLOG_CMD`），`parse_probe` 仍兼容旧的裸数字
+  格式。新增内核计数时改 `KLOG_CMD` + `parse_probe` + `DeviceCollector`
+  三处，并同步 `tests/test_smoke.py`。
+- `Runtime.reload()` **保留** `rt.alerts`（和 tasks/persist 一样）：保存配置
+  不该把「已持续 20 分钟」的告警重置成刚出现。
+- 前端契约：`#alert-banner`（sticky，四档 `is-critical/warn/info/ok`）、
+  `.alert-row`、`.alert-sev`、`.alert-meta`、`.alert-dismiss`；`×` 只静音
+  本次会话（sessionStorage `dgxm.alert.dismiss`），标识带 `firstSeen` /
+  `resolvedAt`，恢复后再次出现会重新展示。告警数量同时写进 `document.title`。
+- `tests/test_alerts.py` 锁死阈值、离线防抖、增量口径、Tracker 生命周期、
+  `/api/overview` 契约与前端静态 id；改告警逻辑必须同时改它。
 
 ## Architecture (the parts that are easy to get wrong)
 

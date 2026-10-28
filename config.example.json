@@ -20,6 +20,18 @@
   "dashboard": {
     "charts": ["cpu", "gpu", "mem", "disk", "gpupower", "net", "netall", "req", "tokrate", "temp"]
   },
+  "alerts": {
+    "enabled": true,
+    "gpu_temp_warn": 85,
+    "gpu_temp_critical": 90,
+    "cpu_temp_warn": 85,
+    "cpu_temp_critical": 90,
+    "mem_warn": 97,
+    "mem_critical": 99,
+    "disk_warn": 90,
+    "disk_critical": 95,
+    "resolved_keep_s": 180
+  },
   "devices": [
     {
       "id": "node01",

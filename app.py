@@ -30,6 +30,7 @@ from dgx_monitor.control import (
 )
 from dgx_monitor.runtime import Runtime, get_runtime, set_runtime
 from dgx_monitor.store import KNOWN_METRICS
+from dgx_monitor import alerts as alerts_mod
 from dgx_monitor import vllm as vllm_mod
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -284,6 +285,7 @@ def _device_status(dev_cfg: dict, data: dict | None, error: str | None = None,
 
     disk_pct = max([int(s.get("percentage") or 0) for s in storage], default=0)
     nv_err = int(gpu.get("nvErrNoMemory") or 0)
+    nv_delta = int(gpu.get("nvErrNoMemoryDelta") or 0)
     ram_pct = int(ram.get("percentage") or 0)
     umem_pct = int(umem.get("percentage") or 0)
 
@@ -330,6 +332,8 @@ def _device_status(dev_cfg: dict, data: dict | None, error: str | None = None,
             "cpuUsed": umem.get("cpuUsed", 0), "used": umem.get("used", 0),
             "available": umem.get("available", 0), "percentage": umem.get("percentage", 0),
             "oomRisk": umem.get("oomRisk", "low"),
+            "oomKills": int(umem.get("oomKills") or 0),
+            "oomKillDelta": int(umem.get("oomKillsDelta") or 0),
         },
         "storage": [{"label": s.get("label", ""), "percentage": s.get("percentage", 0),
                      "used": s.get("used", 0), "total": s.get("total", 0)}
@@ -347,6 +351,11 @@ def _device_status(dev_cfg: dict, data: dict | None, error: str | None = None,
             "smClockPct": throttle.get("smClockPct"),
         },
         "nvErrNoMemory": nv_err,
+        "nvErrDelta": nv_delta,
+        "hardware": {
+            "xidErrors": int((data.get("hardware") or {}).get("xidErrors") or 0),
+            "xidDelta": int((data.get("hardware") or {}).get("xidErrorsDelta") or 0),
+        },
         "services": {
             "vllm_active": (data.get("services") or {}).get("vllm_active"),
             "managed_by": (data.get("services") or {}).get("vllm_managed_by"),
@@ -406,6 +415,10 @@ def _public_config(cfg: dict) -> dict:
     fanboard_keys = ("enabled", "base_url", "fan_id", "timeout", "poll_interval_s",
                      "device_map", "thermal_defaults")
     fanboard = cfg.get("fanboard") or {}
+    alerts_cfg = cfg.get("alerts")
+    alerts_view = ({k: v for k, v in alerts_cfg.items()
+                    if k in alerts_mod.ALERT_KEYS}
+                   if isinstance(alerts_cfg, dict) else {})
     return {
         "listen": cfg.get("listen", {"host": "127.0.0.1", "port": 5000}),
         "auth": {"token_configured": bool(_auth_token(cfg))},
@@ -416,6 +429,8 @@ def _public_config(cfg: dict) -> dict:
         # 区分「未配置」（回退全量）与「显式空数组」（用户全部取消勾选）
         "dashboard": {"charts": _dashboard_charts(cfg),
                       "vllm_metrics": _vllm_metrics(cfg)},
+        # 报警阈值：只回传已知键，避免把未知字段写回配置文件
+        "alerts": alerts_view,
         "devices": devices,
         "vllm": vllm_view,
         "fanboard": {k: fanboard.get(k) for k in fanboard_keys},
@@ -630,6 +645,8 @@ def _tick() -> None:
         pool.shutdown(wait=False, cancel_futures=True)
 
     dev_by_id = {d.get("id"): d for d in devices_cfg}
+    #: 本轮每台设备的告警集合，循环结束后统一交给 AlertTracker 聚合。
+    per_dev_alerts: dict[str, list[dict]] = {}
     for did, data in results:
         online = bool(data.get("online"))
         kind = "" if online else str(data.get("error_kind") or "ssh")
@@ -649,10 +666,19 @@ def _tick() -> None:
             entry["data"] = data
             entry["error"] = data.get("error") if not online else None
             # sparkDash 风格状态摘要（Overview 卡片与详情页共用）
-            entry["status"] = _device_status(
+            status = _device_status(
                 dev_by_id.get(did, {}), data if online else None,
                 error=entry["error"], error_kind=kind,
                 fail_count=entry["fail_count"])
+            entry["status"] = status
+        # 报警判定：离线分支只信 status（state=timeout 不告警），在线分支用原始
+        # data（需要 nvErrNoMemoryDelta / oomKillsDelta / operstate 等字段）。
+        try:
+            per_dev_alerts[did] = alerts_mod.evaluate(
+                dev_by_id.get(did, {}), data, status, rt.cfg.get("alerts"))
+        except Exception:  # noqa: BLE001 - 单台判定异常不能拖垮整轮采集
+            log.exception("设备报警判定异常（%s）", did)
+            per_dev_alerts[did] = []
         if not online:
             continue
         metrics = _device_metrics(data)
@@ -682,6 +708,16 @@ def _tick() -> None:
             rt.persist.append_many(rows)
         except Exception as exc:  # noqa: BLE001 - 持久化失败不中断采集循环
             _warn_throttled("persist:append", f"持久化写入失败（{did}）", exc)
+
+    # 报警生命周期：所有设备处理完再同步。本轮没有结果的设备（collector 缺失 /
+    # 设备被删除）也要参与同步，否则它们的旧告警会永远挂在 active 里。
+    for dev_cfg in devices_cfg:
+        per_dev_alerts.setdefault(dev_cfg.get("id"), [])
+    aconf = alerts_mod.merged_cfg(rt.cfg.get("alerts"))
+    with _lock:
+        state["alerts"] = rt.alerts.sync(
+            per_dev_alerts, time.time(),
+            resolved_keep=aconf["resolved_keep_s"])
 
     # vLLM 状态。fetch_status 内部会做 HTTP（/health、/metrics、/v1/models），
     # 直连失败时还要叠加 SSH 兜底，最坏可累积到 ~25s，足以把整轮 tick 拖垮。
@@ -889,6 +925,30 @@ def _validate_cfg(cfg: dict) -> str | None:
             err = _check_num(fb, key, lo=1, hi=600)
             if err:
                 return "fanboard." + key + " " + err
+    alerts = cfg.get("alerts")
+    if isinstance(alerts, dict):
+        if "enabled" in alerts and not isinstance(alerts["enabled"], bool):
+            return "alerts.enabled 必须是布尔值"
+        for key in ("gpu_temp_warn", "gpu_temp_critical",
+                    "cpu_temp_warn", "cpu_temp_critical"):
+            err = _check_num(alerts, key, lo=0, hi=200)
+            if err:
+                return "alerts." + key + " " + err
+        for key in ("mem_warn", "mem_critical", "disk_warn", "disk_critical"):
+            err = _check_num(alerts, key, lo=0, hi=100)
+            if err:
+                return "alerts." + key + " " + err
+        err = _check_num(alerts, "resolved_keep_s", lo=10, hi=3600)
+        if err:
+            return "alerts.resolved_keep_s " + err
+        # warn 阈值必须低于 critical，否则 critical 永远先命中、warn 形同虚设
+        for warn_key, crit_key in (("gpu_temp_warn", "gpu_temp_critical"),
+                                   ("cpu_temp_warn", "cpu_temp_critical"),
+                                   ("mem_warn", "mem_critical"),
+                                   ("disk_warn", "disk_critical")):
+            w, c = alerts.get(warn_key), alerts.get(crit_key)
+            if isinstance(w, (int, float)) and isinstance(c, (int, float)) and w >= c:
+                return f"alerts.{warn_key} 必须小于 alerts.{crit_key}"
     return None
 
 
@@ -1008,7 +1068,11 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
             snapshot = json.loads(json.dumps(rt.state))
             task_list = rt.tasks.list()
         return jsonify({"devices": snapshot["devices"], "vllm": snapshot["vllm"],
-                        "tasks": task_list, "started": snapshot["started"]})
+                        "tasks": task_list, "started": snapshot["started"],
+                        "alerts": snapshot.get("alerts") or {
+                            "active": [], "resolved": [],
+                            "counts": {"critical": 0, "warn": 0, "info": 0,
+                                       "total": 0}, "updated": 0}})
 
     @app.get("/api/fanboard/status")
     def api_fanboard_status():

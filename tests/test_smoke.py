@@ -481,8 +481,11 @@ def test_build_probe_contains_sparkdash_queries():
     # 网络自动发现 + 链路状态 + 速率
     assert "cat /proc/net/dev" in probe
     assert "operstate" in probe
-    # NV_ERR 计数（grep -c 无匹配会返回 1，必须 || true）
-    assert "grep -c NV_ERR_NO_MEMORY || true" in probe
+    # 内核异常计数（NV_ERR / OOM / Xid）：一次 journalctl 扫描，awk 始终输出 0
+    # 值，末尾仍要 `|| true` 兜底（journalctl 无权限时退出码非 0）
+    assert "NV_ERR_NO_MEMORY" in probe
+    assert "oom-kill" in probe and "NVRM: Xid" in probe
+    assert "|| true" in probe
 
 
 def test_build_probe_escapes_sudo_discovery():
@@ -505,6 +508,57 @@ def test_build_probe_injects_hwmon_allowlist():
     for ph in ("__SVC_CMD__", "__NVERR_CMD__", "__HWMON_CASE__"):
         assert ph not in probe, f"占位符残留: {ph}"
         assert ph not in build_probe("worker"), f"worker 脚本占位符残留: {ph}"
+
+
+def test_parse_probe_klog_counts_and_backward_compat():
+    """NVERR 段兼容旧格式（裸数字）与新格式（nverr=/oom=/xid=）。"""
+    r = parse_probe(SAMPLE_PROBE)
+    assert r["gpu"]["nvErrNoMemory"] == 7
+    assert r["unifiedMemory"]["oomKills"] == 0
+    assert r["hardware"]["xidErrors"] == 0
+
+    probe = SAMPLE_PROBE.replace("===NVERR===\n7\n",
+                                 "===NVERR===\nnverr=9 oom=2 xid=3\n")
+    r = parse_probe(probe)
+    assert r["gpu"]["nvErrNoMemory"] == 9
+    assert r["unifiedMemory"]["oomKills"] == 2
+    assert r["hardware"]["xidErrors"] == 3
+
+
+def test_collector_klog_deltas(monkeypatch):
+    """累计计数只在 DeviceCollector 里做差分；首次采样不能把开机旧错误当新告警。"""
+    import dgx_monitor.collector as collector_mod
+    from dgx_monitor.collector import DeviceCollector
+
+    first = SAMPLE_PROBE.replace("===NVERR===\n7\n",
+                                 "===NVERR===\nnverr=7 oom=1 xid=0\n")
+    second = SAMPLE_PROBE.replace("===NVERR===\n7\n",
+                                  "===NVERR===\nnverr=9 oom=3 xid=2\n")
+    seq = [first, second]
+
+    class _Res:
+        ok = True
+        stderr = ""
+        returncode = 0
+        stdout = ""
+
+    def fake_run(*args, **kwargs):
+        r = _Res()
+        r.stdout = seq.pop(0)
+        return r
+
+    monkeypatch.setattr(collector_mod.ssh, "run", fake_run)
+    c = DeviceCollector({"id": "d1", "alias": "a", "role": "head"},
+                        {"command_timeout": 5})
+    a = c.collect()
+    assert a["gpu"]["nvErrNoMemoryDelta"] == 0
+    assert a["unifiedMemory"]["oomKillsDelta"] == 0
+    assert a["hardware"]["xidErrorsDelta"] == 0
+
+    b = c.collect()
+    assert b["gpu"]["nvErrNoMemoryDelta"] == 2
+    assert b["unifiedMemory"]["oomKillsDelta"] == 2
+    assert b["hardware"]["xidErrorsDelta"] == 2
 
 
 # ─── nvidia-smi 取值解析 ────────────────────────────────────────────────
