@@ -377,6 +377,29 @@ def test_chart_ids_are_in_sync_and_all_consumed():
         assert '"' + cid + '"' in code, f"图表 id {cid} 在 app.js 没有消费点"
 
 
+def test_vllm_metric_ids_are_in_sync_and_all_consumed():
+    """VLLM_METRICS 清单必须与 app.py DEFAULT_VLLM_METRICS 一致，且真有消费点。
+
+    锁法与 charts 相同（历史上「清单里有、app.js 不读」的 id 会让设置页开关
+    无效）。app.js 消费 vllm-<id>，index.html 用 data-vmetric="<id>" 控制显隐。
+    """
+    from pathlib import Path  # noqa: PLC0415
+    import re as _re  # noqa: PLC0415
+    root = Path(__file__).resolve().parent.parent
+    js = (root / "static" / "charts.js").read_text(encoding="utf-8")
+    ids = _re.findall(r'\{\s*id:\s*"([a-z0-9_]+)"',
+                     js.split("VLLM_METRICS =")[1])
+    assert ids == app_mod.DEFAULT_VLLM_METRICS, \
+        f"charts.js 与 DEFAULT_VLLM_METRICS 不同步: {ids}"
+    code = _app_js_code()
+    html = (root / "static" / "index.html").read_text(encoding="utf-8")
+    for vid in ids:
+        assert '"vllm-' + vid + '"' in code, \
+            f"vLLM 参数 id {vid} 在 app.js 没有消费点"
+        assert f'data-vmetric="{vid}"' in html, \
+            f"vLLM 参数 id {vid} 在 index.html 缺失"
+
+
 # ─── 采集间隔：四舍五入 / 非法值兜底 ────────────────────────────────────
 
 def test_runtime_interval_rounds_and_falls_back():

@@ -137,7 +137,7 @@ DEFAULT_CHARTS = [
 # id 对应 index.html 中 .metric[data-vmetric] 与 app.js 的渲染键）。
 # 设置页可勾选子集，未配置（旧配置）时默认全部显示。
 DEFAULT_VLLM_METRICS = [
-    "running", "waiting", "prompt", "gentotal", "genrate", "genavg",
+    "running", "waiting", "prompt", "gentotal", "genrate", "genthr", "genavg",
     "prefill", "kvcache", "gpucache", "prefixh",
     "ttft", "tpot", "e2e", "queue", "infer",
     "avgprompt", "avggen", "swapped", "preempt", "success",
@@ -736,8 +736,12 @@ def _tick() -> None:
         with _lock:
             prev = state.get("vllm") or {}
         if prev.get("reachable") is not None:
+            # 浅拷贝沿用上次结果（metrics 是同一份冻结快照）。stale 标记
+            # 供下方 token 统计跳过差分（冻结计数差分恒为 0），也让前端能
+            # 提示「数据已冻结」而不是把假 0 当成实测值。
             vstatus = dict(prev)
             vstatus["error"] = "状态采集超时（沿用上次结果）"
+            vstatus["stale"] = True
     except Exception as exc:  # noqa: BLE001
         vstatus = {"reachable": False, "error": f"vLLM 状态采集异常: {exc}"}
     if vstatus is None:
@@ -749,62 +753,80 @@ def _tick() -> None:
         gen_total = m.get("generation_tokens_total")
         now_t = time.time()
         ts = state.setdefault("token_stats", {})
-        if gen_total is not None:
-            if not ts.get("reset_ts") or ts.get("base_gen") is None:
-                # 首次采集、重置后或基线缺失：重建基线，尚无平均
-                ts["reset_ts"] = now_t
-                ts["base_gen"] = gen_total
-                gen_dn = None
-                gen_avg = None
-            else:
-                dt = now_t - ts["reset_ts"]
-                gen_dn = gen_total - ts["base_gen"]
-                if gen_dn < 0:
-                    # vLLM 重启致计数归零：重置基线重新统计
+        if vstatus.get("stale"):
+            # 采集超时沿用上次结果：metrics 是同一份冻结快照，照常差分必然
+            # 得到 0 tok/s，且平均速率会随分母增长单调缩水（历史 bug：面板
+            # 长期「生成速率恒 0 / 数值严重偏小」却仍报在线）。超时轮跳过
+            # 差分与基线更新，沿用上一轮算好的速率（dict(prev) 浅拷贝已把
+            # gen_rate 等键带过来）；基线不动 → 恢复后下一轮的差分窗口
+            # 自动覆盖整个超时期间，数值仍然正确。
+            pass
+        else:
+            if gen_total is not None:
+                if not ts.get("reset_ts") or ts.get("base_gen") is None:
+                    # 首次采集、重置后或基线缺失：重建基线，尚无平均
                     ts["reset_ts"] = now_t
                     ts["base_gen"] = gen_total
                     gen_dn = None
                     gen_avg = None
                 else:
-                    gen_avg = round(gen_dn / dt, 2) if dt > 0 else None
-        else:
-            gen_dn = gen_avg = None
-        # 瞬时生成速率（tok/s）：相邻两次采样的计数差 / 时间差；vLLM 重启致
-        # 计数回退时跳过本样本（保持速率为 None），不污染曲线
-        prev_gen = ts.get("prev_gen")
-        prev_ts = ts.get("prev_ts")
-        gen_rate = None
-        if gen_total is not None and prev_gen is not None and prev_ts is not None:
-            dg = gen_total - prev_gen
-            ddt = now_t - prev_ts
-            if dg >= 0 and ddt > 0:
-                gen_rate = round(dg / ddt, 2)
-        ts["prev_gen"] = gen_total
-        ts["prev_ts"] = now_t
-        # prefill 输入速率（tok/s）：相邻两次采样 prompt_tokens_total 增量 / 时间差
-        # 语义：含前缀缓存命中在内的总输入 token 流速（真正 GPU prefill 口径见 local_compute）
-        prev_prompt = ts.get("prev_prompt")
-        prefill_rate = None
-        prompt_total = m.get("prompt_tokens_total")
-        if prompt_total is not None and prev_prompt is not None and prev_ts is not None:
-            dp = prompt_total - prev_prompt
-            dpt = now_t - prev_ts
-            if dp >= 0 and dpt > 0:
-                prefill_rate = round(dp / dpt, 2)
-        ts["prev_prompt"] = prompt_total
-        vstatus["prefill_rate"] = prefill_rate
-        vstatus["gen_total"] = gen_dn
-        vstatus["gen_avg_tps"] = gen_avg
-        vstatus["gen_rate"] = gen_rate
+                    dt = now_t - ts["reset_ts"]
+                    gen_dn = gen_total - ts["base_gen"]
+                    if gen_dn < 0:
+                        # vLLM 重启致计数归零：重置基线重新统计
+                        ts["reset_ts"] = now_t
+                        ts["base_gen"] = gen_total
+                        gen_dn = None
+                        gen_avg = None
+                    else:
+                        gen_avg = round(gen_dn / dt, 2) if dt > 0 else None
+            else:
+                gen_dn = gen_avg = None
+            # 瞬时生成速率（tok/s）：相邻两次采样的计数差 / 时间差；vLLM 重启致
+            # 计数回退时跳过本样本（保持速率为 None），不污染曲线
+            prev_gen = ts.get("prev_gen")
+            prev_ts = ts.get("prev_ts")
+            gen_rate = None
+            if gen_total is not None and prev_gen is not None and prev_ts is not None:
+                dg = gen_total - prev_gen
+                ddt = now_t - prev_ts
+                if dg >= 0 and ddt > 0:
+                    gen_rate = round(dg / ddt, 2)
+            # prefill 输入速率（tok/s）：相邻两次采样 prompt_tokens_total 增量 / 时间差
+            # 语义：含前缀缓存命中在内的总输入 token 流速（真正 GPU prefill 口径见 local_compute）
+            prev_prompt = ts.get("prev_prompt")
+            prefill_rate = None
+            prompt_total = m.get("prompt_tokens_total")
+            if prompt_total is not None and prev_prompt is not None and prev_ts is not None:
+                dp = prompt_total - prev_prompt
+                dpt = now_t - prev_ts
+                if dp >= 0 and dpt > 0:
+                    prefill_rate = round(dp / dpt, 2)
+            # 基线只在拿到本轮计数时更新：metrics 瞬时缺失（探测失败）不清空
+            # 前值，恢复后的差分窗口覆盖断档期，速率曲线不丢样本
+            if gen_total is not None:
+                ts["prev_gen"] = gen_total
+            if prompt_total is not None:
+                ts["prev_prompt"] = prompt_total
+            if gen_total is not None or prompt_total is not None:
+                ts["prev_ts"] = now_t
+            vstatus["prefill_rate"] = prefill_rate
+            vstatus["gen_total"] = gen_dn
+            vstatus["gen_avg_tps"] = gen_avg
+            vstatus["gen_rate"] = gen_rate
     head_id = vllm_cfg.get("head_device")
     if head_id and vstatus.get("reachable"):
         m = vstatus.get("metrics", {})
-        # 内存与持久化共用同一份 (指标名, 取值) 清单，避免两处各写一遍而漂移
+        # 内存与持久化共用同一份 (指标名, 取值) 清单，避免两处各写一遍而漂移。
+        # 速率统一从 vstatus 读：超时沿用轮没有本轮差分结果，值在浅拷贝里。
+        # 超时轮不落盘瞬时速率——冻结差分（恒 0）或携带旧值写进历史都是
+        # 假数据，跳过本轮让 sparkline 留空档，比画一条假平线/假 0 更诚实。
+        stale = bool(vstatus.get("stale"))
         vrows = [
             ("vllm_running", m.get("running")),
             ("vllm_waiting", m.get("waiting")),
-            ("gen_rate", gen_rate),
-            ("prefill_rate", prefill_rate),
+            ("gen_rate", None if stale else vstatus.get("gen_rate")),
+            ("prefill_rate", None if stale else vstatus.get("prefill_rate")),
             ("vllm_kv_cache", m.get("kv_cache_pct")),
             ("vllm_prefix_hit", m.get("prefix_hit_rate")),
             ("vllm_ttft", m.get("ttft_avg")),
@@ -1371,7 +1393,9 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
             rt.state["token_stats"] = {
                 "reset_ts": time.time(), "base_gen": gen,
                 # 保留瞬时速率采样基线：重置平均统计不影响速率曲线的连续性
+                # （prev_prompt 同理——漏了它会让 prefill 速率在重置后丢一轮）
                 "prev_gen": prev.get("prev_gen"), "prev_ts": prev.get("prev_ts"),
+                "prev_prompt": prev.get("prev_prompt"),
             }
             v = rt.state.setdefault("vllm", {})
             v["gen_total"] = None

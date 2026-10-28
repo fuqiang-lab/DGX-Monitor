@@ -211,6 +211,19 @@ python -m pytest tests/          # 338 tests, all offline — no SSH/network nee
 - 前端禁止硬编码引擎名：标题/按钮/确认文案一律用 `ENGINE.label`（`app.js` 的
   `applyEngine()`）；指标名与口径说明用 `data-label-sglang` / `data-tip-sglang`
   属性按引擎切换。设置页、历史页同样按探测结果替换。
+- **token「生成速率」是采样窗口差分口径**（`_tick` 里相邻两轮 `generation_tokens_total`
+  增量 ÷ 间隔），窗口内没有解码产出（空闲/请求间歇/窗口盖住 prefill）时为 0 **属正常**，
+  与引擎日志的瞬时解码吞吐不是一回事。`genthr`（引擎自报 `sglang:gen_throughput`）
+  与它并列展示，供用户交叉验证「口径不同」还是「采集坏了」。
+- **`fetch_status` 超预算沿用上次结果时必须跳过 token 差分**（`vstatus["stale"]`）：
+  超时分支是 `dict(prev)` 浅拷贝，`metrics` 是同一份冻结 dict，照常差分恒为 0——
+  历史上这让面板长期显示「0 tok/s / 平均速率单调缩水」却仍报在线。stale 轮沿用
+  上一轮速率、不更新基线（恢复后差分窗口自动覆盖超时期间）、不落盘瞬时速率；
+  前端用 `#vllm-metrics-note` 显示「⚠ 数据已冻结（采集超时）」（`reachable=true`
+  时也要露，错误不能只在 `!reachable` 分支展示）。差分基线（`prev_gen/prev_prompt/
+  prev_ts`）**只在拿到本轮计数时更新**，一轮探测失败不清空。`tests/test_stats.py`
+  锁死这些行为；VLLM_METRICS 清单同步由 `tests/test_config_save.py` 的
+  `test_vllm_metric_ids_are_in_sync_and_all_consumed` 锁死。
 
 ## sparkDash 采集口径（字段命名，改动前务必对照）
 

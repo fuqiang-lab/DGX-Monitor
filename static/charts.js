@@ -31,6 +31,7 @@ window.VLLM_METRICS = [
   { id: "prompt",    title: "输入 tokens" },
   { id: "gentotal",  title: "生成 tokens" },
   { id: "genrate",   title: "生成速率" },
+  { id: "genthr",    title: "引擎自报速率" },
   { id: "genavg",    title: "平均生成速率" },
   { id: "prefill",   title: "输入(prefill)速率" },
   { id: "kvcache",   title: "KV 占用" },

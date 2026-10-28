@@ -785,6 +785,13 @@ function renderVllm(v) {
       noteEl.textContent = "⚠ 指标未启用";
       noteEl.title = v.metrics_note;
       noteEl.className = "chip is-danger";
+    } else if (v.reachable && v.stale) {
+      /* 状态采集超时、沿用上次结果：指标是冻结快照，速率既非实测也非 0。
+         必须明说，否则「恒 0 tok/s」会被当成真值、平均缩水会被当成实测
+         （历史上这个提示被吞掉过：错误只在 !reachable 时才展示）。 */
+      noteEl.textContent = "⚠ 数据已冻结（采集超时）";
+      noteEl.title = v.error || "状态采集超时，正在沿用上次结果";
+      noteEl.className = "chip is-warn";
     } else {
       noteEl.textContent = "";
       noteEl.className = "chip hidden";
@@ -800,6 +807,11 @@ function renderVllm(v) {
   $("vllm-genrate").textContent = (v.gen_rate != null) ? fmtCount(v.gen_rate) + " tok/s" : "-";
   $("vllm-genavg").textContent =
     (v.gen_avg_tps != null && !isNaN(v.gen_avg_tps)) ? fmtCount(v.gen_avg_tps) + " tok/s" : "-";
+  /* 引擎自报速率（SGLang 的 gen_throughput gauge；vLLM 无此指标显示 -）：
+     与差分口径的「生成速率」并列展示，用于交叉验证——两者差异大通常只是
+     口径与窗口不同（窗口均值 vs 引擎近窗瞬时），不是采集坏了 */
+  $("vllm-genthr").textContent =
+    (m.gen_throughput != null && !isNaN(m.gen_throughput)) ? fmtCount(m.gen_throughput) + " tok/s" : "-";
   $("vllm-prefill").textContent = v.prefill_rate != null ? fmtCount(v.prefill_rate) + " tok/s" : "-";
   $("vllm-kvcache").textContent = m.kv_cache_pct != null ? fmtCount(m.kv_cache_pct) + " %" : "-";
   $("vllm-gpucache").textContent = m.gpu_cache_pct != null ? fmtCount(m.gpu_cache_pct) + " %" : "-";

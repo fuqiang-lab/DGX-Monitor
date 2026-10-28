@@ -235,3 +235,136 @@ def test_tick_stores_gen_rate_inst(monkeypatch, flask_app):
     clock["t"] = 1020.0
     app_mod._tick()
     assert rt.state["vllm"]["gen_rate"] == 10.0
+
+
+def _patch_vllm_pool_timeout(monkeypatch):
+    """让 _tick 的 vLLM 状态采集永远超预算（走「沿用上次结果」分支）。
+
+    真实超时要等 max(3, interval) 秒（fixture 里是 60s），测试等不起；
+    只替换 vllm 专用线程池（thread_name_prefix="vllm"），让 result()
+    立即抛 FuturesTimeout。设备采集池（"collect"）原样透传，不受影响。
+    """
+    real_pool = app_mod.ThreadPoolExecutor
+
+    class _FakeFuture:
+        def result(self, timeout=None):
+            raise app_mod.FuturesTimeout()
+
+    class _MaybeFakePool:
+        def __init__(self, *a, **k):
+            self._real = None if k.get("thread_name_prefix") == "vllm" \
+                else real_pool(*a, **k)
+
+        def submit(self, fn, *a, **k):
+            if self._real is None:
+                return _FakeFuture()
+            return self._real.submit(fn, *a, **k)
+
+        def shutdown(self, *a, **k):
+            if self._real is not None:
+                self._real.shutdown(*a, **k)
+
+    monkeypatch.setattr(app_mod, "ThreadPoolExecutor", _MaybeFakePool)
+    return real_pool
+
+
+def test_token_stats_timeout_reuse_keeps_rate(monkeypatch, flask_app):
+    """采集超时沿用上次结果时，不得用冻结计数器差分出 0 tok/s。
+
+    回归（历史 bug）：超时分支浅拷贝上次结果，metrics 是同一份冻结 dict，
+    照常差分恒为 0——面板长期显示「0 tok/s」、平均速率随分母增长单调缩水，
+    且 reachable 仍为 True、错误提示不展示，用户无从分辨是冻结还是真没流量。
+    """
+    rt = app_mod.get_runtime()
+    clock = {"t": 1000.0}
+    _install_mocks(monkeypatch, clock)
+
+    app_mod._tick()                      # 建基线
+    clock["t"] = 1010.0
+    app_mod._tick()                      # 线性 10 tok/s
+    assert rt.state["vllm"]["gen_rate"] == 10.0
+    assert rt.state["vllm"]["gen_avg_tps"] == 10.0
+
+    # 下一轮状态采集超预算 → 沿用上次结果（metrics 冻结在 600）
+    real_pool = _patch_vllm_pool_timeout(monkeypatch)
+    clock["t"] = 1020.0
+    app_mod._tick()
+    v = rt.state["vllm"]
+    assert v["stale"] is True
+    assert v["error"] == "状态采集超时（沿用上次结果）"
+    # 速率沿用上一轮值：不被冻结计数差分成 0，平均不随 dt 增长缩水
+    assert v["gen_rate"] == 10.0
+    assert v["gen_avg_tps"] == 10.0
+    assert v["gen_total"] == 100.0
+    assert v["metrics"]["generation_tokens_total"] == 600.0   # 冻结快照本身
+    # 基线不动：恢复后差分窗口覆盖整个超时期间
+    assert rt.state["token_stats"]["prev_gen"] == 600.0
+    assert rt.state["token_stats"]["prev_ts"] == 1010.0
+    # 冻结轮不把假速率写进历史：内存/SQLite 的最后一点仍是 1010 那轮的 10.0
+    assert rt.store.series("spark01", "gen_rate")[-1][1] == 10.0
+    assert rt.persist.series("spark01", "gen_rate")[-1][1] == 10.0
+
+    # 恢复采集：t=1030 计数 800，差分 (800-600)/(1030-1010) = 10 tok/s
+    monkeypatch.setattr(app_mod, "ThreadPoolExecutor", real_pool)
+    clock["t"] = 1030.0
+    app_mod._tick()
+    v = rt.state["vllm"]
+    assert not v.get("stale")
+    assert v["gen_rate"] == 10.0
+    assert abs(v["gen_avg_tps"] - 10.0) < 1e-6
+    assert rt.store.series("spark01", "gen_rate")[-1][1] == 10.0
+
+
+def test_token_stats_unreachable_gap_then_recover_covers_window(
+        monkeypatch, flask_app):
+    """瞬时不可达（metrics 缺失）不清空差分基线：恢复后速率窗口覆盖断档期。
+
+    回归：旧逻辑无条件写 ts["prev_gen"]=None / prev_ts=now，一轮探测失败
+    就把基线清掉，恢复后第一轮速率只能显示 "-"（丢一个样本）。
+    """
+    rt = app_mod.get_runtime()
+    clock = {"t": 1000.0}
+    _install_mocks(monkeypatch, clock)
+
+    app_mod._tick()
+    clock["t"] = 1010.0
+    app_mod._tick()
+    assert rt.state["vllm"]["gen_rate"] == 10.0
+
+    # 一轮完全不可达：速率显示 "-"（不是 0），但差分基线保留
+    monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", lambda *a, **k: {
+        "reachable": False, "health": None, "version": None, "model": "",
+        "metrics": {}, "source": "", "error": "down", "ts": clock["t"]})
+    clock["t"] = 1020.0
+    app_mod._tick()
+    v = rt.state["vllm"]
+    assert v["gen_rate"] is None
+    assert not v.get("stale")
+    assert rt.state["token_stats"]["prev_gen"] == 600.0
+    assert rt.state["token_stats"]["prev_ts"] == 1010.0
+
+    # 恢复：t=1030 计数 800 → 差分覆盖 1010→1030 整个断档期，10 tok/s
+    _install_mocks(monkeypatch, clock)
+    clock["t"] = 1030.0
+    app_mod._tick()
+    assert rt.state["vllm"]["gen_rate"] == 10.0
+
+
+def test_frontend_consumes_stale_and_engine_throughput():
+    """前端静态契约：冻结提示必须可见、引擎自报速率可交叉验证。
+
+    - stale：超时沿用轮的速率是冻结值，不提示会被当成实测（假 0/假平线）；
+    - gen_throughput：与差分口径的「生成速率」并列展示，用于区分
+      「口径不同」与「采集冻结」两种数值不匹配。
+    """
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    js = (root / "static" / "app.js").read_text(encoding="utf-8")
+    assert "v.stale" in js, "前端没有消费 vllm.stale 标记"
+    assert "数据已冻结" in js, "前端没有展示「数据已冻结」提示"
+    assert "vllm-genthr" in js and "gen_throughput" in js, \
+        "前端没有渲染引擎自报速率（gen_throughput）"
+    html = (root / "static" / "index.html").read_text(encoding="utf-8")
+    assert 'id="vllm-genthr"' in html, "index.html 缺少引擎自报速率参数框"
+    charts = (root / "static" / "charts.js").read_text(encoding="utf-8")
+    assert '"genthr"' in charts, "charts.js 的 VLLM_METRICS 缺少 genthr"
