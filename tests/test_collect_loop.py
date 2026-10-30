@@ -82,6 +82,31 @@ def test_slow_device_does_not_block_others(flask_app, monkeypatch):
     assert state["spark02"]["online"] is True
 
 
+def test_tick_discards_results_when_config_reloaded(flask_app, monkeypatch):
+    """采集期间热重载：本轮结果必须丢弃，不能写进刚替换的新 state。
+
+    回归：_tick 开头缓存了 `state = rt.state`，而 PUT /api/config 会**替换**
+    rt.state。保存那一刻正在跑的这轮会把设备结果/alerts/vllm 全写进即将被
+    丢弃的旧对象——表现为「保存后一屏空白 / 告警消失一个周期」。
+    """
+    monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", _ok_status)
+    rt = app_mod.get_runtime()
+
+    def reload_then_collect(collector, timeout=None):
+        rt.reload(dict(rt.cfg))     # 模拟保存配置：state/collectors 全换新
+        return {"online": True, "cpu": {"usage": 1.0}}
+
+    monkeypatch.setattr(app_mod, "_collect_device", reload_then_collect)
+    app_mod._tick()
+
+    state = rt.state
+    assert all(not d["online"] for d in state["devices"].values()), \
+        "旧配置的采集结果不该发布到新 state"
+    assert rt.store.series("spark01", "cpu_pct") == []
+    # vLLM 段同样整轮跳过（fetch_status 未调用，仍是初始占位）
+    assert state["vllm"].get("reachable") is False
+
+
 def test_device_exception_is_isolated(flask_app, monkeypatch):
     """单台采集抛异常不能影响其他设备。"""
     monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", _ok_status)

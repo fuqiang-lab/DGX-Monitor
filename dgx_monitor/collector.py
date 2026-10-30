@@ -877,8 +877,10 @@ class DeviceCollector:
                  vllm_cfg: dict | None = None):
         self.device_cfg = device_cfg
         self.device_id = device_cfg["id"]
-        self.alias = device_cfg["alias"]
-        self.role = device_cfg.get("role", "worker")
+        # alias 仅作诊断标签（SSH 层自己从 device_cfg 取），缺省不该影响采集：
+        # 只配 host 的设备（paramiko 直连）在 config 里根本没有这个键。
+        self.alias = device_cfg.get("alias") or ""
+        self.role = device_cfg.get("role") or "worker"
         #: spark / host —— 决定 VRAM 口径（GB10 UMA vs 独显主机）
         self.kind = device_cfg.get("kind", "spark")
         #: 服务 unit 由它派生（unit_pattern / service），不再写死 dspark-vllm

@@ -24,6 +24,7 @@ import uuid
 from . import discover
 from . import engine as engine_mod
 from . import ssh
+from . import vllm as vllm_mod
 
 # worker 机经 head 跳板：固定免密密钥与地址（与现状脚本一致）
 _WORKER_JUMP = ("ssh -o BatchMode=yes -i ~/.ssh/id_ed25519_nvsync_cluster_assistant "
@@ -228,16 +229,8 @@ def check_power_auth(host_cfg: dict, ssh_cfg: dict) -> bool:
 
 
 def _find_head(cfg: dict, devices: list[dict]) -> dict | None:
-    """在设备清单中定位配置的 head 设备。"""
-    head_id = (cfg.get("vllm") or {}).get("head_device")
-    for d in devices:
-        if d.get("id") == head_id:
-            return d
-    # head_device 未配时回退第一个 role=head 的设备，保证可用
-    for d in devices:
-        if d.get("role") == "head":
-            return d
-    return None
+    """在设备清单中定位 head 设备（与 vllm / app 的落盘口径共用同一实现）。"""
+    return vllm_mod.head_cfg_of(cfg.get("vllm") or {}, devices)
 
 
 def _ssh(head_cfg: dict, ssh_cfg: dict, cmd: str, timeout: int) -> ssh.SSHResult:

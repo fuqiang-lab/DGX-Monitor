@@ -108,6 +108,15 @@ _HISTOGRAM_AVG = [
 _LINE_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)\{?[^}]*\}?\s+([0-9.eE+-]+)$")
 
 
+#: 计数器类输出键：同一指标的多条 label 序列（如 request_success_total 的
+#: finished_reason）必须**累加**才是总量，逐行覆盖会只剩最后一条。
+_COUNTER_KEYS = {
+    "prompt_tokens_total", "generation_tokens_total", "success_total",
+    "preemptions_total", "aborted_total", "prefix_queries_total",
+    "prefix_hits_total",
+}
+
+
 def parse_metrics(text: str) -> dict:
     out: dict = {}
     for raw in text.splitlines():
@@ -122,19 +131,27 @@ def parse_metrics(text: str) -> dict:
             fval = float(val)
         except ValueError:
             continue
-        if name in _GAUGE_KEYS:
-            out[_GAUGE_KEYS[name]] = fval
-        elif name in _HISTOGRAM_SUM:
-            out[_HISTOGRAM_SUM[name]] = fval
-        elif name in _HISTOGRAM_COUNT:
-            out[_HISTOGRAM_COUNT[name]] = fval
+        key = _GAUGE_KEYS.get(name)
+        if key is not None:
+            if key in _COUNTER_KEYS:
+                out[key] = out.get(key, 0.0) + fval
+            else:
+                # 瞬时量（running / 占用率）不能跨序列相加，保持「后者生效」
+                out[key] = fval
+            continue
+        key = _HISTOGRAM_SUM.get(name) or _HISTOGRAM_COUNT.get(name)
+        if key is not None:
+            # sum/count 是观测值累加，多条 label 序列同样求和
+            out[key] = out.get(key, 0.0) + fval
     for sum_key, count_key, avg_key in _HISTOGRAM_AVG:
-        if out.get(count_key):
+        # count 存在而 sum 缺失（响应被截断/半截页面）时不能 KeyError：
+        # 异常会冒到 fetch_status 之外，把「服务在线」误报成不可达。
+        if out.get(count_key) and out.get(sum_key) is not None:
             out[avg_key] = round(out[sum_key] / out[count_key], 4)
     # Prefix 缓存命中率（%）：hits / queries，来自两个单调计数器
     if out.get("prefix_queries_total"):
         out["prefix_hit_rate"] = round(
-            out["prefix_hits_total"] / out["prefix_queries_total"] * 100, 1)
+            out.get("prefix_hits_total", 0.0) / out["prefix_queries_total"] * 100, 1)
     elif out.get("cache_hit_rate") is not None:
         # SGLang 直接给出 0~1 的 cache_hit_rate，换算成与 vLLM 一致的百分比口径
         out["prefix_hit_rate"] = round(out["cache_hit_rate"] * 100, 1)
@@ -151,6 +168,36 @@ def _fetch_text(url: str, api_key: str | None = None, timeout: int = 5):
         return r.status_code, r.text
     except requests.RequestException:
         return None, ""
+
+
+#: SSH 兜底时 curl 追加在 stdout 末尾的状态码标记（正文里不会出现）
+_SSH_CODE_MARKER = "__DGXM_HTTP_CODE__"
+
+
+def _fetch_ssh_text(head_cfg: dict, ssh_cfg: dict, url: str,
+                    timeout: int = 20) -> tuple[int | None, str]:
+    """在 head 机本地 curl，返回 (HTTP 状态码, 响应体)。
+
+    必须显式取状态码：`curl` 不带 `-f` 时 **404 的响应体也走 stdout、退出码也是 0**，
+    只判断「命令成功且输出非空」会把 404 的错误体当成指标数据。本项目实际跑
+    SGLang，`/metrics` 默认就是 404——那样面板会显示一堆 "-" 却不提示
+    「指标未启用」，用户只能以为面板坏了。
+    """
+    cmd = f"curl -s -m 8 -w '{_SSH_CODE_MARKER}%{{http_code}}' {url}"
+    res = ssh.run(head_cfg, cmd, timeout=timeout,
+                  connect_timeout=int(ssh_cfg.get("connect_timeout", 8)),
+                  batch_mode=bool(ssh_cfg.get("batch_mode", True)))
+    if not res.ok:
+        return None, ""
+    text = res.stdout or res.output or ""
+    idx = text.rfind(_SSH_CODE_MARKER)
+    if idx < 0:
+        return None, text
+    body = text[:idx]
+    try:
+        return int(text[idx + len(_SSH_CODE_MARKER):].strip()), body
+    except ValueError:
+        return None, body
 
 
 def _probe_version(base: str) -> tuple[str | None, str]:
@@ -219,14 +266,17 @@ def _probe_engine_live(base: str, metrics_text: str) -> tuple[dict, str]:
     return dict(engine_mod.engine_spec(engine_mod.DEFAULT_ENGINE_ID)), ""
 
 
-def _head_cfg_of(cfg: dict, devices: list[dict]) -> dict | None:
-    """定位 head 设备：vllm.head_device 优先，缺失时回退第一个 role=head。
+def head_cfg_of(cfg: dict, devices: list[dict]) -> dict | None:
+    """定位 head 设备：vllm.head_device 优先，缺失/改名时回退第一个 role=head。
 
-    设备 id 改名后 head_device 常常没同步更新，没有兜底会让 SSH 状态查询静默失效。
+    **这是全项目唯一的 head 判定入口**（vllm.fetch_status、control 控制路径、
+    app 的指标落盘与日志接口都调它）。历史上有四处各写一份，其中两处直接用
+    裸 `head_device`：设备 id 改名后配置没同步时，面板数据正常（有兜底），
+    但 vLLM 指标会被写到一个不存在的设备 id 下、日志接口直接 400。
     """
     head_id = cfg.get("head_device")
     for d in devices:
-        if d["id"] == head_id:
+        if d.get("id") == head_id:
             return d
     for d in devices:
         if d.get("role") == "head":
@@ -289,7 +339,7 @@ def fetch_status(cfg: dict, devices: list[dict], ssh_cfg: dict) -> dict:
         return out
 
     # 2) SSH 兜底：在 head 机本地 curl（端口跟随 api_base，不再写死 8888）
-    head_cfg = _head_cfg_of(cfg, devices)
+    head_cfg = head_cfg_of(cfg, devices)
     local = discover.local_http_base(cfg.get("api_base", ""))
     if head_cfg:
         res = ssh.run(
@@ -302,22 +352,19 @@ def fetch_status(cfg: dict, devices: list[dict], ssh_cfg: dict) -> dict:
             out["reachable"] = True
             out["health"] = 200
             out["source"] = "ssh"
-            res2 = ssh.run(
-                head_cfg,
-                f"curl -s {local}/metrics",
-                timeout=20, connect_timeout=int(ssh_cfg.get("connect_timeout", 8)),
-                batch_mode=bool(ssh_cfg.get("batch_mode", True)),
-            )
+            # 与直连分支对齐：只有 HTTP 200 才算「指标可用」。404 的响应体
+            # （SGLang 未开 --enable-metrics）不能当数据，否则「指标未启用」的
+            # 提示会静默消失，面板只剩一堆 '-'。
+            mcode, mtext = _fetch_ssh_text(head_cfg, ssh_cfg, f"{local}/metrics")
             # SSH 兜底路径：用抓到的 metrics 文本判定引擎，抓不到则静态兜底
             spec = engine_mod.detect_engine(
-                base, full_cfg,
-                metrics_text=(res2.stdout if res2.ok else "") or "")
+                base, full_cfg, metrics_text=mtext if mcode == 200 else "")
             out["engine"] = spec
-            if res2.ok and (res2.stdout or "").strip():
-                out["metrics"] = parse_metrics(res2.stdout)
+            if mcode == 200 and mtext.strip():
+                out["metrics"] = parse_metrics(mtext)
                 out["metrics_available"] = True
             else:
-                out["metrics_note"] = _metrics_note(None, spec)
+                out["metrics_note"] = _metrics_note(mcode, spec)
             out["version"] = _probe_ssh_version(head_cfg, ssh_cfg, local)
             models = discover.fetch_api_models_ssh(head_cfg, ssh_cfg, api_key,
                                                    cfg.get("api_base", ""))

@@ -178,10 +178,13 @@ python -m pytest tests/          # 338 tests, all offline — no SSH/network nee
 ## Architecture (the parts that are easy to get wrong)
 
 - `app.py` is the only entrypoint. `create_app()` builds the Flask app and a `Runtime` (dgx_monitor/runtime.py) held in a process-global via `get_runtime()`/`set_runtime()`. `PUT /api/config` hot-applies via `rt.reload(new_cfg)`（**不要**再换一个新的 `Runtime`：那会丢任务历史并泄漏 SQLite 连接）。保存语义是「提交什么改什么」（`_deep_merge` / `_merge_devices`），写盘走同目录临时文件 + `os.replace` 原子替换。
+  **保存顺序不能改**：`_normalize_devices`（补 `name`/`role`/`alias`/`port` 默认值）→ `_validate_cfg` → 写盘 → `reload`；`reload` 抛异常时必须把旧文件原文写回（否则磁盘上留下校验通过但启动即崩的配置）。设备缺 `name`/`alias` 曾经能通过校验，写盘后 `Runtime._init_state` / `DeviceCollector` 抛 `KeyError` → 500，重启直接起不来。运行时侧同样用 `.get` 兜底（手改 config.json 不经过 PUT）。
+- `_tick` 开头缓存的 `rt.state` 不能用于发布结果：`Runtime.reload()` 会**原地替换** state/store 并把 `generation+1`。采集完成后要比较 `rt.generation` 快照，变了就丢弃本轮（否则结果写进被丢弃的旧对象）；各 `with _lock` 块内再取一次 `rt.state`，防止发布途中被换。
 - Two metric stores run in parallel per sample: in-memory `MetricsStore` (ring buffer for realtime sparklines) and `SQLiteStore` (durable history). **SQLite timestamps are milliseconds internally; every query/API returns seconds.** `series(..., limit=n)` 截断的是**最近** n 个点（先 `ORDER BY ts DESC` 取再升序返回），不是最早的 n 个。
 - `collector.py` builds a shell probe script per device; the probe differs by `role` — head 用 `unit_pattern`（默认 `dspark-*,dsv41*`）派生的正则查 service 状态（多个 unit 任一 active 即 active），workers 用 `roll-managed` marker（它们的推理服务由 head 管理，绝不在 worker 上查 systemd）。**别再硬编码 `dspark-vllm.service`**：本项目实际跑的是 `dsv41.service`。`parse_probe`/`parse_metrics` 是单元测试的解析器。
 - SSH (`dgx_monitor/ssh.py`): paramiko when a device has `host` + `password`/`key_file`; otherwise falls back to system `ssh` with the NVIDIA Sync alias (`DGX-Spark0x`)。系统路径下若 `host` 是 IP 字面量，改用 `_system_ssh_argv` 的 `-o HostName=<ip> -o HostKeyAlias=<alias>` 直连 IP；Popen **必须** `stdin=DEVNULL`（否则 ssh 收完结果仍挂在 stdin 上等 EOF，见上文「采集超时 ≠ 设备离线」）。Gotcha: paramiko `read(timeout)` treats the arg as a **byte count**, not a timeout — call `read()` with no args. 建连握手必须在全局 `_pool_lock` **之外**（按设备 `_conn_locks` 串行化），否则一台设备 8s 握手会把其余设备全堵住。
-- Inference-service status: direct LAN API first, SSH curl on the head node as fallback. `vllm._head_cfg_of` falls back to the first `role=head` device when `vllm.head_device` is stale (device ids get renamed more often than config does).
+- Inference-service status: direct LAN API first, SSH curl on the head node as fallback. `vllm.head_cfg_of` is the **唯一** head 判定入口（`head_device` 优先，过期/改名时回退第一个 `role=head`），被 `fetch_status`、`control._find_head`、`_tick` 的指标落盘与 `/api/vllm/logs` 共用——别在别处直接读 `vllm.head_device`，否则面板有数据但历史写到幽灵 id、日志接口 400。
+- SSH 兜底的 `curl` **必须取 HTTP 状态码**（`vllm._fetch_ssh_text` 用 `-w '<marker>%{http_code}'`）：不带 `-f` 时 404 也返回退出码 0，只看「命令成功 + 输出非空」会把 404 错误体当指标数据，SGLang 未开 `--enable-metrics` 时「指标未启用」提示会静默消失。
 
 ## 引擎适配：vLLM / SGLang（改动前务必对照）
 

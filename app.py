@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import secrets
+import shlex
 import tempfile
 import threading
 import time
@@ -95,8 +96,8 @@ def resolve_config_path(path: str | None = None) -> Path:
     return Path(os.environ.get("DGX_MONITOR_CONFIG", DEFAULT_CONFIG)).expanduser()
 
 
-def _write_config_atomic(path: Path, cfg: dict) -> None:
-    """原子写配置：同目录临时文件 + os.replace。
+def _write_text_atomic(path: Path, text: str) -> None:
+    """原子写文本：同目录临时文件 + os.replace。
 
     直接 open(..., "w") 会先截断目标文件，中途异常/断电就留下半截 JSON，
     下次启动 load_config 直接抛异常且没有备份可回滚。os.replace 在同一文件
@@ -106,7 +107,7 @@ def _write_config_atomic(path: Path, cfg: dict) -> None:
     fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.write(text)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -118,10 +119,22 @@ def _write_config_atomic(path: Path, cfg: dict) -> None:
         raise
 
 
+def _write_config_atomic(path: Path, cfg: dict) -> None:
+    """原子写配置（JSON 序列化后交给 _write_text_atomic）。"""
+    _write_text_atomic(path, json.dumps(cfg, ensure_ascii=False, indent=2))
+
+
 
 def _auth_token(cfg: dict | None) -> str:
-    """读取 auth.token（可选认证令牌）；未配置时返回空串（兼容模式）。"""
-    return (cfg or {}).get("auth", {}).get("token", "") or ""
+    """读取 auth.token（可选认证令牌）；未配置时返回空串（兼容模式）。
+
+    auth 不是对象时（手改配置写错类型）按「未配置」处理，绝不能在这里抛
+    AttributeError——它挂在每个 /api/* 的 before_request 上。
+    """
+    auth = (cfg or {}).get("auth")
+    if not isinstance(auth, dict):
+        return ""
+    return auth.get("token", "") or ""
 
 
 # 仪表盘可显示图表清单（与 static/charts.js 顺序一致）。设置页可勾选子集，
@@ -514,9 +527,13 @@ def _keep_secrets(old_cfg: dict, new_cfg: dict) -> None:
         # 保存设置时若未提交 services 则沿用旧值，避免误删
         if "services" not in nv and isinstance(ov.get("services"), list):
             nv["services"] = ov["services"]
-    # auth.token 不在设置页表单内：未提交新 token 时保留旧值，避免被清空
-    if not _auth_token(new_cfg) and _auth_token(old_cfg):
-        new_cfg["auth"] = old_cfg.get("auth", {})
+    # auth.token 不在设置页表单内：未提交新 token 时保留旧值，避免被清空。
+    # 提交了**非对象**的 auth 时不在这里修（那会被静默改成旧值），留给
+    # _validate_cfg 报 400——非法输入应该被拒绝，而不是被悄悄吞掉。
+    auth_new = new_cfg.get("auth")
+    if auth_new is None or isinstance(auth_new, dict):
+        if not _auth_token(new_cfg) and _auth_token(old_cfg):
+            new_cfg["auth"] = old_cfg.get("auth", {})
     # listen 由 config.json/启动参数管理，设置页无此字段：始终保留旧值
     if old_cfg.get("listen"):
         new_cfg["listen"] = old_cfg["listen"]
@@ -593,8 +610,8 @@ def _tick() -> None:
     ssh_cfg = rt.ssh_cfg
     vllm_cfg = rt.vllm_cfg
     store = rt.store
-    state = rt.state
     interval = rt.interval
+    generation = rt.generation
 
     # 设备采集并行化：SSH 探测是最耗时环节，各设备之间无共享状态，并发执行
     # 以消除「多设备串行累加」带来的长周期（实际周期 ≈ 最慢那台 + interval）。
@@ -645,12 +662,25 @@ def _tick() -> None:
         pool.shutdown(wait=False, cancel_futures=True)
 
     dev_by_id = {d.get("id"): d for d in devices_cfg}
+    # 采集期间可能发生了热重载（PUT /api/config 走 Runtime.reload，原地换掉
+    # cfg/state/collectors 并把 generation+1）。本轮结果是按**旧配置**采集的：
+    # 发布到新 state 会混入已删除设备、报警也按旧设备表判定，而 store 也已
+    # 换新（写到旧环形缓冲等于白写）。直接丢弃这一轮，下一轮就用新配置。
+    # 注意不能只比较 `get_runtime() is rt`：热重载是原地替换，runtime 对象不变。
+    if get_runtime() is not rt or rt.generation != generation:
+        log.info("采集期间配置已热重载，丢弃本轮结果")
+        return
     #: 本轮每台设备的告警集合，循环结束后统一交给 AlertTracker 聚合。
     per_dev_alerts: dict[str, list[dict]] = {}
     for did, data in results:
         online = bool(data.get("online"))
         kind = "" if online else str(data.get("error_kind") or "ssh")
         with _lock:
+            # 紧接着 _lock 内再取一次 state：热重载会**替换** rt.state，
+            # 使用 tick 开头缓存的旧 state 会把本轮结果写进即将被丢弃的对象
+            # （保存配置后那一轮看不见更新）。_lock 同时保护 reload，因此在锁内
+            # 取到的 state 与本锁块内的写入必然属于同一个 Runtime。
+            state = rt.state
             # 先建条目再写字段：热重载（Runtime.reload 会重建 state）或设备集合
             # 变动后，这里可能还没有该设备，直接下标赋值会抛 KeyError，导致
             # 其后的所有设备结果都不再写入 state（表现为一批设备永远不刷新）。
@@ -715,6 +745,7 @@ def _tick() -> None:
         per_dev_alerts.setdefault(dev_cfg.get("id"), [])
     aconf = alerts_mod.merged_cfg(rt.cfg.get("alerts"))
     with _lock:
+        state = rt.state
         state["alerts"] = rt.alerts.sync(
             per_dev_alerts, time.time(),
             resolved_keep=aconf["resolved_keep_s"])
@@ -734,7 +765,7 @@ def _tick() -> None:
             vpool.shutdown(wait=False, cancel_futures=True)
     except FuturesTimeout:
         with _lock:
-            prev = state.get("vllm") or {}
+            prev = rt.state.get("vllm") or {}
         if prev.get("reachable") is not None:
             # 浅拷贝沿用上次结果（metrics 是同一份冻结快照）。stale 标记
             # 供下方 token 统计跳过差分（冻结计数差分恒为 0），也让前端能
@@ -747,6 +778,7 @@ def _tick() -> None:
     if vstatus is None:
         vstatus = {"reachable": False, "error": "状态采集超时"}
     with _lock:
+        state = rt.state
         state["vllm"] = vstatus
         # token 统计：自最近一次重置以来的平均生成速率（tok/s）与累计生成量
         m = vstatus.get("metrics", {})
@@ -814,7 +846,8 @@ def _tick() -> None:
             vstatus["gen_total"] = gen_dn
             vstatus["gen_avg_tps"] = gen_avg
             vstatus["gen_rate"] = gen_rate
-    head_id = vllm_cfg.get("head_device")
+    head_cfg = vllm_mod.head_cfg_of(vllm_cfg, devices_cfg)
+    head_id = head_cfg.get("id") if head_cfg else None
     if head_id and vstatus.get("reachable"):
         m = vstatus.get("metrics", {})
         # 内存与持久化共用同一份 (指标名, 取值) 清单，避免两处各写一遍而漂移。
@@ -892,6 +925,36 @@ def _collect_loop() -> None:
             time.sleep(remain)
 
 
+def _normalize_devices(cfg: dict) -> None:
+    """补齐设备记录的派生字段（name / role / alias / port），再交给校验与写盘。
+
+    背景：`Runtime._init_state` 与 `DeviceCollector` 历史上按下标取
+    `name` / `role` / `alias`。API 客户端提交「只配 host」的设备（paramiko
+    路径完全合法）能通过校验、写盘成功，随后热应用抛 KeyError → 500，
+    而**磁盘上留下的正是这份坏配置**，重启时 create_app 直接崩溃。
+
+    这里在写盘前统一补默认值；runtime/collector 侧另有 `.get` 兜底，因为
+    手改 config.json 不经过本函数，启动路径同样不能被一个缺键打死。
+    """
+    devices = cfg.get("devices")
+    if not isinstance(devices, list):
+        return
+    for d in devices:
+        if not isinstance(d, dict):
+            continue
+        did = str(d.get("id") or "")
+        alias = d.get("alias") if isinstance(d.get("alias"), str) else ""
+        name = d.get("name") if isinstance(d.get("name"), str) else ""
+        if not name.strip():
+            d["name"] = alias or did
+        if not isinstance(d.get("role"), str) or not d["role"].strip():
+            d["role"] = "worker"
+        if not isinstance(d.get("alias"), str):
+            d["alias"] = ""
+        if d.get("port") is None:
+            d["port"] = 22
+
+
 def _validate_cfg(cfg: dict) -> str | None:
     """校验配置，返回 None 或错误信息。
 
@@ -906,16 +969,46 @@ def _validate_cfg(cfg: dict) -> str | None:
         return "至少需要一台设备"
     seen: set[str] = set()
     for d in devices:
+        if not isinstance(d, dict):
+            return "devices 里的每一项都必须是对象"
         did = d.get("id")
         if not did:
             return "设备缺少 id"
         if did in seen:
             return f"设备 id 重复: {did}"
         seen.add(did)
+        # 这些字段会被 Runtime/DeviceCollector 直接使用，类型错会让热应用或
+        # 请求处理抛异常（不是「配置不生效」而是 500），必须在这儿挡住。
+        for key in ("name", "role", "host", "alias", "user"):
+            val = d.get(key)
+            if val is not None and not isinstance(val, str):
+                return f"设备 {did} 的 {key} 必须是字符串"
+        if d.get("role") and d["role"] not in ("head", "worker"):
+            return f"设备 {did} 的 role 只能是 head 或 worker"
         if not (d.get("host") or d.get("alias")):
             return f"设备 {did} 需配置 host 或 alias"
+        port = d.get("port")
+        if port is not None:
+            if isinstance(port, bool):
+                return f"设备 {did} 的 port 必须是 1~65535 的整数"
+            try:
+                port_num = int(port)
+            except (TypeError, ValueError):
+                return f"设备 {did} 的 port 必须是 1~65535 的整数"
+            if not 1 <= port_num <= 65535:
+                return f"设备 {did} 的 port 必须是 1~65535 的整数"
     if not isinstance(cfg.get("vllm"), dict):
         return "缺少 vllm 配置"
+    auth = cfg.get("auth")
+    if auth is not None and not isinstance(auth, dict):
+        # _auth_token 会对 auth 调 .get()，非对象会在每个 /api/* 请求里抛 500
+        return "auth 必须是对象（可用 auth.token）"
+    vllm_cfg = cfg.get("vllm") or {}
+    for key in ("api_base", "head_device", "unit_pattern", "engine", "image",
+                "model", "container_name", "service", "default_service"):
+        val = vllm_cfg.get(key)
+        if val is not None and not isinstance(val, str):
+            return f"vllm.{key} 必须是字符串"
 
     err = _check_num(cfg, "collect_interval", lo=1, hi=3600)
     if err:
@@ -1008,6 +1101,10 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         rt = get_runtime()
         if rt is None:
             return jsonify({"error": "服务未就绪"}), 503  # fail-closed
+        auth_cfg = rt.cfg.get("auth")
+        if auth_cfg is not None and not isinstance(auth_cfg, dict):
+            # 手改配置写错类型：宁可 fail-closed 也不能当成「没配 token」放行
+            return jsonify({"error": "配置错误：auth 必须是对象（auth.token）"}), 503
         token = _auth_token(rt.cfg)
         if not token:
             return None  # 未配置 token：兼容模式放行
@@ -1063,24 +1160,43 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         _keep_secrets(old_cfg, new_cfg)
         # 剥除 GET 视图回传的派生字段（_has_* 等），避免落盘
         _strip_derived(new_cfg)
+        # 补齐缺省的派生字段（name/role/alias/port）：以前缺键会通过校验并写盘，
+        # 随后 reload 抛 KeyError → 500，磁盘上留下「重启即崩」的配置。
+        _normalize_devices(new_cfg)
         err = _validate_cfg(new_cfg)
         if err:
             return jsonify({"error": err}), 400
         # 写盘路径与启动时解析出来的必须一致（含 DGX_MONITOR_CONFIG）
         path = rt.cfg_path if rt else None
         cfg_path = Path(path) if path and str(path) not in ("None", "") else resolve_config_path()
+        # 保留旧文件原文：热应用失败时要能原样回滚（校验通过 ≠ 一定能构建 Runtime）
+        old_text: str | None = None
+        try:
+            old_text = cfg_path.read_text(encoding="utf-8")
+        except OSError:
+            old_text = None
         try:
             _write_config_atomic(cfg_path, new_cfg)
         except OSError as e:
             return jsonify({"error": f"配置写入失败: {e}"}), 500
         # 热应用：复用同一个 Runtime（保留任务历史 / SQLite 连接 / generation）
-        with _lock:
-            if rt is None:
-                set_runtime(Runtime(new_cfg))
-                get_runtime().cfg_path = str(cfg_path)
-            else:
-                rt.reload(new_cfg)
-                rt.cfg_path = str(cfg_path)
+        try:
+            with _lock:
+                if rt is None:
+                    set_runtime(Runtime(new_cfg))
+                    get_runtime().cfg_path = str(cfg_path)
+                else:
+                    rt.reload(new_cfg)
+                    rt.cfg_path = str(cfg_path)
+        except Exception as exc:  # noqa: BLE001 - 热应用失败必须回滚磁盘
+            log.exception("配置热应用失败，回滚磁盘配置")
+            if old_text is not None:
+                try:
+                    _write_text_atomic(cfg_path, old_text)
+                except OSError:
+                    log.exception("配置回滚失败（磁盘可能残留新配置）")
+            return jsonify({
+                "error": f"配置已通过校验但热应用失败，已回滚: {exc}"}), 500
         return jsonify({"ok": True, "message": "配置已保存并热应用"})
 
     @app.get("/api/overview")
@@ -1334,11 +1450,9 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         rt = get_runtime()
         lines = request.args.get("lines", default=100, type=int)
         lines = max(10, min(lines, 500))
-        head_cfg = None
-        for d in rt.devices_cfg:
-            if d["id"] == rt.vllm_cfg.get("head_device"):
-                head_cfg = d
-                break
+        # 与 _tick 落盘、control 控制路径共用同一判定：head_device 过期时回退
+        # 第一个 role=head，否则会出现「面板有数据但日志接口 400」的口径分裂。
+        head_cfg = vllm_mod.head_cfg_of(rt.vllm_cfg, rt.devices_cfg)
         if not head_cfg:
             return jsonify({"error": "未配置 head 设备"}), 400
         from dgx_monitor import control as control_mod
@@ -1346,7 +1460,9 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         container = control_mod.active_container_name(rt.cfg, rt.devices_cfg, rt.ssh_cfg)
         if not container:
             return jsonify({"error": "未发现正在运行的服务容器"}), 400
-        cmd = f"docker logs --tail {lines} {container} 2>&1 || echo '容器不存在或未运行'"
+        # 容器名来自远端脚本挖掘：必须转义后再拼命令
+        cmd = (f"docker logs --tail {int(lines)} {shlex.quote(str(container))} "
+               f"2>&1 || echo '容器不存在或未运行'")
         res = control_mod._ssh(head_cfg, rt.ssh_cfg, cmd, timeout=30)
         return jsonify({"logs": res.output, "returncode": res.returncode})
 
@@ -1473,11 +1589,16 @@ def main() -> None:
     )
 
     cfg = load_config(args.config)
-    host = args.host or cfg["listen"].get("host", "127.0.0.1")
-    port = args.port or int(cfg["listen"].get("port", 5000))
+    listen = cfg.get("listen") or {}
+    host = args.host or listen.get("host", "127.0.0.1")
+    try:
+        port = args.port or int(listen.get("port", 5000))
+    except (TypeError, ValueError):
+        port = 5000
     app = create_app(args.config)
-    print(f"[dgx-monitor] 监听 {host}:{port}  （设备: "
-          + ", ".join(d["name"] for d in cfg["devices"]) + "）")
+    devices = [d for d in (cfg.get("devices") or []) if isinstance(d, dict)]
+    names = ", ".join(str(d.get("name") or d.get("id") or "未命名") for d in devices)
+    print(f"[dgx-monitor] 监听 {host}:{port}  （设备: {names}）")
     app.run(host=host, port=port, debug=False, threaded=True)
 
 

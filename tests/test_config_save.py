@@ -253,6 +253,88 @@ def test_validation_runs_on_merged_config(app_and_path):
         "/api/config", json={"devices": [], "vllm": {}}).status_code == 400
 
 
+# ─── 设备记录缺键：不能「写盘成功但重启即崩」 ──────────────────────────
+
+def test_put_config_fills_missing_device_fields(app_and_path):
+    """只配 host 的设备（paramiko 直连）应补默认值，而不是 500 + 写坏磁盘。
+
+    回归：`_validate_cfg` 只要求 host 或 alias，而 `Runtime._init_state` /
+    `DeviceCollector` 历史上按下标取 name/role/alias。于是这类**合法**配置
+    能通过校验、写盘成功，随后 reload 抛 KeyError → 500，磁盘上留下的正是
+    那份坏配置 —— 下次启动 create_app 直接崩。
+    """
+    app, path, cfg = app_and_path
+    payload = _settings_page_payload(cfg)
+    payload["devices"] = [{"id": "solo", "host": "10.0.0.9",
+                           "user": "fuqiang", "password": "pw"}]
+    r = _client(app).put("/api/config", json=payload)
+    assert r.status_code == 200, r.get_json()
+
+    disk = json.loads(path.read_text(encoding="utf-8"))
+    dev = disk["devices"][0]
+    assert dev["name"], "name 必须被补齐（面板/启动横幅都要用）"
+    assert dev["role"] == "worker", "缺省 role 应回落到 worker"
+    assert dev["alias"] == "", "缺省 alias 补空串，不能留缺键"
+    assert dev["port"] == 22
+
+    # 真正的验收点：重启能起来（以前这里是 KeyError: 'name' / 'alias'）
+    app_mod.set_runtime(None)
+    app2 = app_mod.create_app(str(path), start_loop=False)
+    assert app2 is not None
+    assert app_mod.get_runtime().state["devices"]["solo"]["name"] == "solo"
+
+
+def test_hot_apply_failure_rolls_back_disk(app_and_path, monkeypatch):
+    """校验通过但热应用失败时，磁盘必须回滚（否则留下「重启即崩」的配置）。"""
+    app, path, cfg = app_and_path
+    before = path.read_text(encoding="utf-8")
+    rt = app_mod.get_runtime()
+    cfg_before = rt.cfg
+
+    def boom(new_cfg):
+        raise RuntimeError("模拟 reload 失败")
+
+    monkeypatch.setattr(rt, "reload", boom)
+    r = _client(app).put("/api/config", json=_settings_page_payload(cfg))
+    assert r.status_code == 500
+    assert "回滚" in r.get_json()["error"]
+    assert path.read_text(encoding="utf-8") == before, "热应用失败必须还原磁盘"
+    # 内存里的配置同样不能被这次失败的保存污染
+    assert rt.cfg is cfg_before
+
+
+def test_validate_rejects_non_object_auth(app_and_path):
+    """auth 不是对象时要在保存时 400，而不是每个 /api/* 请求都 500。"""
+    app, path, cfg = app_and_path
+    before = path.read_text(encoding="utf-8")
+    payload = _settings_page_payload(cfg)
+    payload["auth"] = "not-an-object"
+    r = _client(app).put("/api/config", json=payload)
+    assert r.status_code == 400, r.get_json()
+    assert "auth" in r.get_json()["error"]
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_validate_rejects_bad_device_field_types():
+    """设备字段类型错误要在保存时挡住（Runtime/Collector 会直接用它们）。"""
+    bad = [
+        {"id": "a", "host": "h", "name": 5},
+        {"id": "a", "host": "h", "role": 1},
+        {"id": "a", "host": "h", "role": "master"},
+        {"id": "a", "host": "h", "alias": 3},
+        {"id": "a", "host": "h", "port": 0},
+        {"id": "a", "host": "h", "port": 70000},
+        {"id": "a", "host": "h", "port": "abc"},
+        {"id": "a", "host": "h", "port": True},
+    ]
+    for dev in bad:
+        cfg = {"devices": [dev], "vllm": {}}
+        assert app_mod._validate_cfg(cfg) is not None, dev
+    # 合法的数值字符串（手写配置常见）仍然放行
+    ok = {"devices": [{"id": "a", "host": "h", "port": "2222"}], "vllm": {}}
+    assert app_mod._validate_cfg(ok) is None
+
+
 def test_settings_js_does_not_hardcode_config_sections():
     """设置页不得再硬编码它没有输入框的配置段（这是丢配置的源头）。
 

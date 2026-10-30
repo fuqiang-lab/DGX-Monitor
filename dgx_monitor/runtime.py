@@ -49,20 +49,32 @@ class Runtime:
     def _init_collectors(self, cfg) -> dict:
         ssh_cfg = cfg.get("ssh", {})
         vllm_cfg = cfg.get("vllm", {})
+        # 缺 id 的设备直接跳过：手改 config.json 不走 PUT 校验，一个坏条目
+        # 不该让整个 Runtime 构造失败（那样连面板都打不开）。
         return {d["id"]: DeviceCollector(d, ssh_cfg, vllm_cfg)
-                for d in cfg.get("devices", [])}
+                for d in (cfg.get("devices") or []) if d.get("id")}
 
     @staticmethod
     def _init_state(cfg) -> dict:
+        devices: dict[str, dict] = {}
+        for d in cfg.get("devices") or []:
+            did = d.get("id")
+            if not did:
+                continue
+            alias = d.get("alias") if isinstance(d.get("alias"), str) else ""
+            name = d.get("name") if isinstance(d.get("name"), str) else ""
+            role = d.get("role") if isinstance(d.get("role"), str) else ""
+            # 一律 .get + 兜底：历史上这里用 d["name"]/d["role"] 下标取值，
+            # 手改配置少写一个键就会让 create_app 直接抛 KeyError。
+            devices[did] = {
+                "id": did, "name": name or alias or did, "role": role or "worker",
+                "alias": alias, "mgmt_ip": d.get("mgmt_ip", ""),
+                # power_auth=None 表示「尚未探测」——探测已挪到后台线程，
+                # 初值不能用 False，否则启动瞬间会误报「电源未授权」。
+                "online": False, "power_auth": None, "data": None, "error": None,
+            }
         return {
-            "devices": {
-                d["id"]: {"id": d["id"], "name": d["name"], "role": d["role"],
-                          "alias": d.get("alias", ""), "mgmt_ip": d.get("mgmt_ip", ""),
-                          # power_auth=None 表示「尚未探测」——探测已挪到后台线程，
-                          # 初值不能用 False，否则启动瞬间会误报「电源未授权」。
-                          "online": False, "power_auth": None, "data": None, "error": None}
-                for d in cfg.get("devices", [])
-            },
+            "devices": devices,
             "vllm": {"reachable": False, "error": "尚未采集"},
             # 报警快照由 _tick 末尾写入；初值给空集合，保证首屏 /api/overview
             # 结构稳定（前端不必做 undefined 判断）。

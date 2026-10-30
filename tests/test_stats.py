@@ -237,6 +237,24 @@ def test_tick_stores_gen_rate_inst(monkeypatch, flask_app):
     assert rt.state["vllm"]["gen_rate"] == 10.0
 
 
+def test_vllm_metrics_persist_under_resolved_head(monkeypatch, flask_app):
+    """head_device 过期时，vLLM 指标必须落在 role=head 的设备上。
+
+    历史实现直接用裸 `vllm.head_device`：面板数据正常（fetch_status 内部有回退），
+    但历史库会多出一个不存在的设备 id，形成查不到的「幽灵设备」。
+    """
+    rt = app_mod.get_runtime()
+    rt.cfg["vllm"]["head_device"] = "spark-old"   # 设备改名后没同步
+    clock = {"t": 1000.0}
+    _install_mocks(monkeypatch, clock)
+
+    app_mod._tick()
+    assert rt.store.series("spark01", "vllm_running")
+    assert rt.persist.series("spark01", "vllm_running")
+    assert rt.store.series("spark-old", "vllm_running") == []
+    assert rt.persist.series("spark-old", "vllm_running") == []
+
+
 def _patch_vllm_pool_timeout(monkeypatch):
     """让 _tick 的 vLLM 状态采集永远超预算（走「沿用上次结果」分支）。
 

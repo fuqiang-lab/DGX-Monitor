@@ -106,6 +106,49 @@ def test_parse_metrics_vllm_unchanged():
     assert m["generation_tokens_total"] == 200
 
 
+def test_parse_metrics_sums_multi_label_counters():
+    """同一 counter 的多条 label 序列必须累加，不能只留最后一条。
+
+    `vllm:request_success_total{finished_reason=...}` 天然是多行；逐行覆盖
+    会让「已完成请求」只剩某一个 reason 的计数（实测 100/20/5 只显示 5）。
+    """
+    text = """\
+vllm:request_success_total{finished_reason="stop"} 100
+vllm:request_success_total{finished_reason="length"} 20
+vllm:request_success_total{finished_reason="abort"} 5
+vllm:prompt_tokens_total{model_name="a"} 300
+vllm:prompt_tokens_total{model_name="b"} 42
+vllm:e2e_request_latency_seconds_sum{model_name="a"} 10
+vllm:e2e_request_latency_seconds_sum{model_name="b"} 2
+vllm:e2e_request_latency_seconds_count{model_name="a"} 40
+vllm:e2e_request_latency_seconds_count{model_name="b"} 10
+vllm:num_requests_running{model_name="a"} 2
+vllm:num_requests_running{model_name="b"} 3
+"""
+    m = vllm_mod.parse_metrics(text)
+    assert m["success_total"] == 125
+    assert m["prompt_tokens_total"] == 342
+    # 直方图的 sum/count 同样跨序列累加，均值才对得上
+    assert m["e2e_sum"] == 12 and m["e2e_count"] == 50
+    assert m["e2e_avg"] == round(12 / 50, 4)
+    # 瞬时量（每模型在跑请求数）不做跨序列相加的语义假设，保持后者生效
+    assert m["running"] == 3
+
+
+def test_parse_metrics_missing_histogram_sum_does_not_raise():
+    """count 有、sum 没有（响应被截断）时不能抛 KeyError。
+
+    异常会冒到 _tick 的兜底分支，把「服务在线」显示成不可达——
+    实测一条 `..._count 10` 就足以复现。
+    """
+    m = vllm_mod.parse_metrics("vllm:e2e_request_latency_seconds_count 10\n")
+    assert m["e2e_count"] == 10
+    assert "e2e_avg" not in m
+    # hits 缺失时命中率按 0 计，同样不能 KeyError
+    m2 = vllm_mod.parse_metrics("vllm:prefix_cache_queries_total 100\n")
+    assert m2["prefix_hit_rate"] == 0.0
+
+
 def test_fetch_status_reports_engine_when_unreachable(monkeypatch):
     """服务没起来也要显示正确引擎名（走镜像名静态兜底）。"""
     called = {}
@@ -115,7 +158,7 @@ def test_fetch_status_reports_engine_when_unreachable(monkeypatch):
         return None, ""
 
     monkeypatch.setattr(vllm_mod, "_fetch_text", fake_fetch)
-    monkeypatch.setattr(vllm_mod, "_head_cfg_of", lambda cfg, dev: {"id": "spark01"})
+    monkeypatch.setattr(vllm_mod, "head_cfg_of", lambda cfg, dev: {"id": "spark01"})
     monkeypatch.setattr(vllm_mod.ssh, "run",
                         lambda *a, **k: type("R", (), {"ok": False, "text": "",
                                                        "stdout": "", "output": ""})())
@@ -160,8 +203,90 @@ def test_head_cfg_falls_back_to_role_head():
     """head_device 改名后没同步时，靠 role=head 兜底，否则 SSH 状态查询静默失效。"""
     devices = [{"id": "spark02", "role": "worker"},
                {"id": "fq-dgx-01", "role": "head"}]
-    got = vllm_mod._head_cfg_of({"head_device": "spark01"}, devices)
+    got = vllm_mod.head_cfg_of({"head_device": "spark01"}, devices)
     assert got["id"] == "fq-dgx-01"
+
+
+def test_find_head_matches_vllm_resolution():
+    """control 的 head 判定必须与 vllm 共用同一实现。
+
+    历史上有四处各写一份，其中两处（vLLM 指标落盘、/api/vllm/logs）直接用裸
+    head_device：设备改名后面板有数据但历史写到幽灵 id、日志接口 400。
+    """
+    from dgx_monitor import control as control_mod
+
+    devices = [{"id": "spark02", "role": "worker"},
+               {"id": "fq-dgx-01", "role": "head"}]
+    cfg = {"vllm": {"head_device": "spark01"}}
+    assert control_mod._find_head(cfg, devices)["id"] == "fq-dgx-01"
+    assert vllm_mod.head_cfg_of(cfg["vllm"], devices)["id"] == "fq-dgx-01"
+    # 配了有效 head_device 时以它为准（role=head 只做兜底）
+    cfg2 = {"vllm": {"head_device": "spark02"}}
+    assert control_mod._find_head(cfg2, devices)["id"] == "spark02"
+
+
+# ---------- SSH 兜底的 HTTP 状态码口径 ----------
+
+class _SshResult:
+    def __init__(self, ok: bool, stdout: str = "", text: str = ""):
+        self.ok = ok
+        self.stdout = stdout
+        self.output = stdout
+        self.text = text
+
+
+def _ssh_metrics_fallback(monkeypatch, metrics: tuple[bool, str]):
+    """把直连打成不可达，并伪造 SSH 兜底的 health / metrics 响应。"""
+    monkeypatch.setattr(vllm_mod, "_fetch_text", lambda *a, **k: (None, ""))
+    ok, payload = metrics
+
+    def fake_run(cfg, cmd, **kw):
+        if "/health" in cmd:
+            return _SshResult(True, "200", "200")
+        if "/metrics" in cmd:
+            # payload 末尾带状态码标记，复刻 `curl -s -w '<marker>%{http_code}'`
+            return _SshResult(ok, payload)
+        return _SshResult(True, "", "")
+
+    monkeypatch.setattr(vllm_mod.ssh, "run", fake_run)
+    cfg = {"api_base": "http://10.0.0.1:8888", "head_device": "spark01",
+           "image": "lmsysorg/sglang:dev-dsv41"}
+    devices = [{"id": "spark01", "role": "head"}]
+    return vllm_mod.fetch_status(cfg, devices, {})
+
+
+def test_ssh_fallback_404_metrics_is_not_available(monkeypatch):
+    """回归：curl 对 404 同样退出码 0，不能把错误体当成「指标可用」。
+
+    本项目 SGLang 的 /metrics 默认 404（需 --enable-metrics）。以前 SSH 兜底
+    分支只看 `res.ok`，于是 metrics_available=True、note 为空——面板显示一堆
+    '-' 却没有任何解释。
+    """
+    out = _ssh_metrics_fallback(
+        monkeypatch, (True, '{"detail":"Not Found"}__DGXM_HTTP_CODE__404'))
+    assert out["source"] == "ssh" and out["reachable"] is True
+    assert out["engine"]["id"] == "sglang"
+    assert out["metrics_available"] is False
+    assert out["metrics"] == {}
+    assert "404" in out["metrics_note"]
+    assert "--enable-metrics" in out["metrics_note"]
+
+
+def test_ssh_fallback_200_metrics_are_parsed(monkeypatch):
+    """HTTP 200 时照常解析，且状态码标记不能污染最后一个指标。"""
+    out = _ssh_metrics_fallback(
+        monkeypatch, (True, SGLANG_METRICS + "__DGXM_HTTP_CODE__200"))
+    assert out["metrics_available"] is True
+    assert out["metrics_note"] == ""
+    assert out["metrics"]["running"] == 3
+    assert out["metrics"]["kv_cache_pct"] == 84.2
+
+
+def test_ssh_fallback_unreachable_metrics_has_no_note_code(monkeypatch):
+    """curl 直接失败（连不上）时 note 走「未能读取」，不能声称是 404。"""
+    out = _ssh_metrics_fallback(monkeypatch, (False, ""))
+    assert out["metrics_available"] is False
+    assert "未能读取" in out["metrics_note"]
 
 
 # ---------- 控制方式选择（systemd / 脚本直控 / 未授权） ----------
