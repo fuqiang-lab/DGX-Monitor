@@ -200,6 +200,16 @@ python -m pytest tests/          # 338 tests, all offline — no SSH/network nee
 - 服务发现：`vllm.unit_pattern` 支持**逗号分隔多个通配**，默认 `dspark-*,dsv41*`。
   单 pattern 会漏掉命名不同的真实服务（dsv41.service 不叫 dspark-*）。
   每个 unit 带 `engine` 标记；目录级 `engine` 取 active unit 的引擎。
+- **`unit_pattern` 是纯名字通配，会顺带命中非推理 unit**（如 `dsv41-watchdog.service`
+  是集群看护，不承载模型）。这类 unit 由 `discover._is_auxiliary_unit()` 判为
+  `auxiliary=True`：口径是「挖不到 model/container **且** 名字/描述命中
+  watchdog|monitor|health|guard|agent|exporter 等关键字」，挖到模型的一律照常展示。
+  - `_dedupe_models()` **跳过**辅助 unit → 它们不会出现在「切换模型」卡片里；
+    `units` 视图仍完整保留（诊断要看得到），配置显式声明的 unit 不判辅助。
+  - `control.vllm_switch()` 的 `others` 与容器清理只用 `_switchable_units()`，
+    **绝不能把辅助 unit 当「其它服务」stop**——否则一次模型切换就把看门狗停掉；
+    把辅助 unit 当切换目标会直接 400 拒绝，而不是停掉真服务去「启动看门狗」。
+  - `tests/test_discover.py` / `tests/test_control.py` 锁死这三点。
 - 服务控制（`control.unit_control_plan`）：按授权情况自动选方式 ——
   ① unit 在 `sudo -n -l` 里 → `sudo systemctl {action} <unit>`；
   ② 否则若有自带脚本（unit 同目录 `svc.sh`）→ `cd <dir> && ./svc.sh {action}`（免 root）；
@@ -306,3 +316,13 @@ python -m pytest tests/          # 338 tests, all offline — no SSH/network nee
   早退分支若不重置，上一轮因授权/activating 置灰的按钮会永远禁用，从现象看就是「控制坏了」。
 - unit 处于 systemd `activating`（oneshot 启动中）时禁用 `start` 按钮并给出 `is-warn` 提示，
   否则用户会以为「点了启动没反应」而反复点击。
+- **FanBoard 风扇模式的选中态由实际模式驱动**（`setFanModeActive()`，按 `st.mode` 加
+  `.is-active`）。**别在 HTML 里给某个模式按钮写死 `btn warn`**——那会让自动温控下
+  「手动」按钮也一直橙着，用户以为当前就是手动。
+- **轮询回读绝不能覆盖用户正在编辑的滑块**：`refreshFanState()` 回写 `#fan-speed`
+  必须受 `fanDirty` 守卫（`input` 置脏、`change` 清除）。板子状态有 15s 缓存
+  （`_fan_state_ttl`），应用后立刻回读拿到的还是旧 duty，照写回就把用户刚设的值冲掉
+  （现象：风速要调好几次、第一次应用又跳回滑块的初始 60%）。下发时用 `fanExpected`
+  乐观显示刚下发的值，板子跟上或超过 `FAN_EXPECT_TTL_MS` 才交回真实值。
+  `tests/test_fanboard.py` 的 `test_polling_does_not_overwrite_user_speed_edit` /
+  `test_manual_button_has_no_hardcoded_warn_color` 锁死这两点。

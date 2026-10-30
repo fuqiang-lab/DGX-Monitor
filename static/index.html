@@ -144,9 +144,12 @@
         <div class="pc-group-title">🌬 FanBoard 风扇控制
           <span id="fanboard-state" class="muted"></span>
         </div>
+        <!-- 两个模式按钮的选中态由 app.js refreshFanState() 按板子实际模式切换
+             `.is-active`；不要再给「手动」写死 `btn warn`——那会让自动温控下
+             手动按钮也一直橙着（用户以为当前是手动）。 -->
         <div class="pc-actions">
           <button id="fan-mode-auto" class="btn" title="切回主板内置温控（自动转速）">🌡 自动温控</button>
-          <button id="fan-mode-manual" class="btn warn" title="切手动并应用下方风速">🎚 手动</button>
+          <button id="fan-mode-manual" class="btn" title="切手动并应用下方风速">🎚 手动</button>
         </div>
         <div class="pc-fan-wrap" id="fan-manual" style="display:none">
           <label class="pc-fan-label">风速

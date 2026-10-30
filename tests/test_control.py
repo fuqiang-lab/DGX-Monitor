@@ -43,6 +43,55 @@ def test_vllm_status_detects_active_and_models(remote):
     assert active_model["model"] == "deepseek-v4-flash-0731"
 
 
+# ---------- 辅助 unit（看护类）不会被切换流程停掉 ----------
+
+WATCHDOG_UNIT = """\
+[Unit]
+Description=DeepSeek-V4.1-Flash 3x DGX Spark health watchdog (whole-cluster restart)
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/dsv41-watchdog.sh
+Restart=always
+"""
+
+
+def _watchdog_remote(monkeypatch, **kw):
+    r = FakeRemote(active={"dspark-0731-stage.service": "active"}, **kw)
+    r.extra_units["dsv41-watchdog.service"] = WATCHDOG_UNIT
+    return install(monkeypatch, r)
+
+
+def test_switch_does_not_stop_watchdog_unit(monkeypatch):
+    """切换模型绝不能顺手停掉看门狗（unit_pattern 会顺带命中 dsv41*）。
+
+    旧行为：`others = 全部 unit - 目标`，看门狗被当作「其它服务」stop，
+    一次模型切换就把整机看护停掉；它若停不掉还会让整个切换判失败。
+    """
+    remote = _watchdog_remote(monkeypatch)
+    tasks = TaskManager()
+    tid, err = vllm_switch(make_cfg(), DEVICES, SSH_CFG,
+                           "deepseek-v4-flash-vision-exp", tasks)
+    assert err is None, err
+    assert prom(tasks)["status"] == "done"
+    stops = [c for h, c, t in remote.calls if c.startswith("sudo systemctl stop")]
+    assert not any("dsv41-watchdog" in c for c in stops), stops
+    assert set(stops) == {"sudo systemctl stop dspark-0731-stage.service",
+                          "sudo systemctl stop dspark-vllm.service"}
+
+
+def test_switch_rejects_auxiliary_unit_as_target(monkeypatch):
+    """把看门狗当切换目标 → 明确拒绝（否则会停掉真正的推理服务去「启动看门狗」）。"""
+    init_remote = _watchdog_remote(monkeypatch)
+    tasks = TaskManager()
+    tid, err = vllm_switch(make_cfg(), DEVICES, SSH_CFG,
+                           "dsv41-watchdog.service", tasks)
+    assert tid is None
+    assert err and "不承载模型" in err
+    stops = [c for h, c, t in init_remote.calls if c.startswith("sudo systemctl stop")]
+    assert stops == [], "被拒绝的切换不得执行任何 stop"
+
+
 # ---------- 切换命令序列（互斥） ----------
 
 def test_switch_by_model_stops_others_then_starts(remote):

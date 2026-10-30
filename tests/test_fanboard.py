@@ -460,3 +460,78 @@ def test_frontend_guidance_matches_http_scheme():
     assert "base_url" in shown, shown
     assert "enabled" in shown, shown
 
+
+# ---- 前端控制面板：模式选中态与「轮询覆盖用户输入」两道回归 ----
+
+def _app_js() -> str:
+    from pathlib import Path
+    return (Path(__file__).resolve().parent.parent / "static" / "app.js") \
+        .read_text(encoding="utf-8")
+
+
+def _index_html() -> str:
+    from pathlib import Path
+    return (Path(__file__).resolve().parent.parent / "static" / "index.html") \
+        .read_text(encoding="utf-8")
+
+
+def test_manual_button_has_no_hardcoded_warn_color():
+    """「手动」按钮不能写死 .btn.warn。
+
+    用户报的 bug：自动温控下「🎚 手动」按钮仍是橙色高亮，看起来像当前就是手动。
+    选中态必须由 refreshFanState() 按板子实际模式加 `.is-active`，
+    而不是靠一个与状态无关的固定样式类。
+    """
+    html = _index_html()
+    import re
+    tag = re.search(r'<button[^>]*id="fan-mode-manual"[^>]*>', html)
+    assert tag, "找不到 #fan-mode-manual 按钮"
+    assert "warn" not in tag.group(0), (
+        "手动按钮又写死了 warn 配色——会在自动温控下也高亮: " + tag.group(0))
+    auto = re.search(r'<button[^>]*id="fan-mode-auto"[^>]*>', html)
+    assert auto and "warn" not in auto.group(0)
+
+
+def test_refresh_fan_state_toggles_mode_active_class():
+    """两种模式必须互斥高亮，且未知模式都不高亮。"""
+    src = _app_js()
+    body = src[src.index("function setFanModeActive("):]
+    body = body[:body.index("\n}")]
+    assert 'classList.toggle("is-active", mode === "auto")' in body
+    assert 'classList.toggle("is-active", mode === "manual")' in body
+    # refreshFanState 必须真的调用它（两处：不可用分支清空 + 正常分支按模式）
+    refresh = src[src.index("async function refreshFanState()"):]
+    refresh = refresh[:refresh.index("\n}\n")]
+    assert refresh.count("setFanModeActive(") >= 2
+
+
+def test_polling_does_not_overwrite_user_speed_edit():
+    """轮询回来的旧转速不得覆盖用户正在编辑的滑块。
+
+    用户报的 bug：调风速要试好几次，第一次应用后又跳回 60%。原因是采集轮询
+    每轮都调 refreshFanState()，而板子状态有 15s 缓存，应用后立刻回读拿到的
+    还是旧 duty，前端照写回就把用户刚设的值冲掉了（60 是滑块的初始 value）。
+    """
+    src = _app_js()
+    refresh = src[src.index("async function refreshFanState()"):]
+    refresh = refresh[:refresh.index("\n}\n")]
+    # 回写滑块必须受 fanDirty 保护（守卫写在 if 行，赋值在其后）
+    lines = refresh.splitlines()
+    idx = [i for i, ln in enumerate(lines) if '$("fan-speed").value =' in ln]
+    assert idx, "找不到滑块回写语句（逻辑被搬走也要同步更新本用例）"
+    for i in idx:
+        ctx = " ".join(lines[max(0, i - 2):i + 1])
+        assert "fanDirty" in ctx, "滑块回写没有 fanDirty 守卫: " + ctx
+    # 拖动即置脏，松开才清
+    assert "fanDirty = true" in src and "fanDirty = false" in src
+
+
+def test_tree_state_reflects_just_sent_value():
+    """下发后以「期望值」显示，板子跟上才交回真实值（避免确认框/状态被旧值刷回）。"""
+    src = _app_js()
+    post = src[src.index("function postFanAction("):]
+    post = post[:post.index("\n}\n")]
+    assert "fanExpected" in post, "下发路径必须记录期望值，否则会被 15s 缓存冲回旧值"
+    # 下发失败要清掉期望值，不能一直显示一个注定实现不了的状态
+    assert "fanExpected = null" in post
+

@@ -66,6 +66,16 @@ _RE_VAR_DEF = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[\"']?(/[^\"'\s]+|\./
 # 运行中的真实模型档案字段白名单（/v1/models data 项）
 _MODEL_KEYS = ("id", "root", "max_model_len", "owned_by", "created")
 
+# ---- 辅助 unit 判定（不承载模型，绝不能出现在「切换模型」列表里）----
+# unit_pattern 是纯名字通配（默认 dspark-*,dsv41*），顺带命中的看护/监控类
+# unit（如 dsv41-watchdog.service「health watchdog」）以前会被当成「一个模型」
+# 列进切换卡，并在切换时被当作「其它服务」逐个 stop —— 等于把看门狗停掉。
+# 判定口径：**名字或描述命中下列关键字** 且 启动链里挖不到 model/container。
+# 挖得到模型的 unit 一律照常展示（宁可多显示，不能把真服务藏掉）。
+_AUX_UNIT_RE = re.compile(
+    r"(?i)(?:watch[-_]?dog|monitor(?!ing)|health|guard|keep[-_]?alive|"
+    r"exporter|agent|prometheus|node[-_]?exporter|daemon[-_]?ctl)")
+
 
 def parse_unit_files(text: str) -> list[str]:
     """解析 `systemctl list-unit-files` 输出，返回匹配的 unit 文件名单（带 .service）。"""
@@ -264,6 +274,18 @@ def _fetch_api_models_ssh(head: dict, ssh_cfg: dict, api_key: str,
 fetch_api_models_ssh = _fetch_api_models_ssh
 
 
+def _is_auxiliary_unit(unit: str, desc: str, model: str, container: str) -> bool:
+    """该 unit 是否是「辅助服务」（监控/看护类），而非承载模型的推理服务。
+
+    只有**同时满足**「挖不到模型与容器」与「名字/描述命中看护类关键字」才判辅助：
+    真实推理服务即使暂时挖不到模型名（启动链读不到），只要 unit 名与描述干净就
+    照常保留——不能因为一次挖掘失败把可用服务藏起来。
+    """
+    if (model or "").strip() or (container or "").strip():
+        return False
+    return bool(_AUX_UNIT_RE.search(f"{unit} {desc}"))
+
+
 def _unit_catalog_one(head: dict, ssh_cfg: dict, unit: str,
                       override: dict | None) -> dict:
     """挖掘单个 unit 的元数据（unit 片段 + 启动链脚本/env 文本）。
@@ -344,6 +366,11 @@ def _unit_catalog_one(head: dict, ssh_cfg: dict, unit: str,
         "engine": engine_id,
         "script_dir": script_dir,
         "script": script_name,
+        # auxiliary=True：监控/看护类 unit，不承载模型（见 _is_auxiliary_unit）。
+        # 显式写进 config 服务表的 unit 视为用户承认它是可切换服务，不判辅助。
+        "auxiliary": (False if override
+                      else _is_auxiliary_unit(unit, info["desc"] or unit,
+                                              meta["model"], meta["container"])),
     }
 
 
@@ -609,10 +636,18 @@ def _config_fallback(cfg: dict) -> list[dict]:
 
 
 def _dedupe_models(table: list[dict]) -> list[dict]:
-    """按模型 id 去重为「可切换模型」列表：同模型多承载时取主承载服务。"""
+    """按模型 id 去重为「可切换模型」列表：同模型多承载时取主承载服务。
+
+    **辅助 unit（auxiliary=True）不参与**：它们是监控/看护服务，不承载模型，
+    进了切换列表就会被当成「一个模型」，切换时还会被 `vllm_switch` 当作
+    「其它服务」stop 掉（见 _is_auxiliary_unit）。它们在 `units` 视图里仍然
+    完整保留，供诊断查看。
+    """
     groups: dict[str, list[dict]] = {}
     order: list[str] = []
     for u in table:
+        if u.get("auxiliary"):
+            continue
         key = u.get("model") or f"__unit__:{u.get('unit')}"
         if key not in groups:
             groups[key] = []

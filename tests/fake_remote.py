@@ -208,6 +208,9 @@ class FakeRemote:
             "dspark-vision.service": "disabled",
             "dspark-vllm.service": "disabled",
         }
+        # 额外的 unit（默认空）：{unit名: (unit片段, 是否列出)}。
+        # 用于模拟「unit_pattern 顺带命中的非推理 unit」，如 dsv41-watchdog.service。
+        self.extra_units: dict[str, str] = {}
 
     def run(self, host, command, timeout=60, **kw):
         self.calls.append((host, command, timeout))
@@ -219,9 +222,16 @@ class FakeRemote:
             if self.empty_units:
                 return SSHResult(0, "", "")
             if "'dspark-*'" in cmd:
-                return SSHResult(0, UNIT_TABLE, "")
+                extra = "".join(f"{u} disabled enabled\n" for u in self.extra_units
+                                if u.startswith("dspark"))
+                return SSHResult(0, UNIT_TABLE + extra, "")
+            if "'dsv41*'" in cmd:
+                extra = "".join(f"{u} enabled enabled\n" for u in self.extra_units
+                                if u.startswith("dsv41"))
+                return SSHResult(0, extra, "")
             names = [c for c in cmd.split() if c.endswith(".service")]
-            rows = [ln for ln in UNIT_TABLE.splitlines()
+            src = UNIT_TABLE + "".join(f"{u} disabled enabled\n" for u in self.extra_units)
+            rows = [ln for ln in src.splitlines()
                     if any(ln.strip().startswith(n) for n in names)]
             return SSHResult(0, "\n".join(rows) + "\n", "")
         if cmd.startswith("systemctl is-active "):
@@ -230,7 +240,8 @@ class FakeRemote:
             return SSHResult(0, "\n".join(lines), "")
         if cmd.startswith("systemctl cat "):
             unit = cmd.split()[2]
-            return SSHResult(0, UNIT_CATS.get(unit, ""), "")
+            text = UNIT_CATS.get(unit) or self.extra_units.get(unit, "")
+            return SSHResult(0, text, "")
         if cmd.startswith("cat "):
             texts = []
             for tok in cmd.split()[1:]:

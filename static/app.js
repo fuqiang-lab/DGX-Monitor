@@ -1148,8 +1148,24 @@ async function postAction(url, okMsg) {
 }
 
 /* ---------- 控制面板：FanBoard 风扇 ---------- */
+// 用户正在编辑风速（拖过滑块）→ 轮询回来的旧值不得覆盖输入框。
+// 这是「调好几次才设置成功、第一次应用总是跳回 60%」的根因之一：
+// 板子状态有 15s 缓存，应用后立刻回读拿到的还是旧 duty，前端照写回就冲掉了输入。
+let fanDirty = false;
+// 最后一次下发的期望状态 {mode, speed, at}：板子还没跟上时以它为准（乐观显示）
+let fanExpected = null;
+// 「期望状态」的有效期：板子两段式（PUT thermal → POST apply）生效通常 <15s，
+// 超过这个时间还没对齐，就认为下发没成功，交回板子真实值显示。
+const FAN_EXPECT_TTL_MS = 30000;
+
 function setFanManualVisible(show) {
   $("fan-manual").style.display = show ? "block" : "none";
+}
+
+function setFanModeActive(mode) {
+  // 选中态必须由实际模式驱动：两个按钮互斥高亮，未知模式都不高亮
+  $("fan-mode-auto").classList.toggle("is-active", mode === "auto");
+  $("fan-mode-manual").classList.toggle("is-active", mode === "manual");
 }
 
 async function refreshFanState() {
@@ -1169,31 +1185,65 @@ async function refreshFanState() {
     $("fan-mode-auto").disabled = true;
     $("fan-mode-manual").disabled = true;
     $("fan-apply").disabled = true;
+    setFanModeActive(null);
     setFanManualVisible(false);
     return;
   }
   $("fan-mode-auto").disabled = false;
   $("fan-mode-manual").disabled = false;
   $("fan-apply").disabled = false;
-  const modeTxt = st.mode === "manual"
-    ? ("手动 · 风速 " + (st.speed != null ? st.speed + "%" : "?"))
-    : st.mode === "auto" ? "自动温控" : "未知";
-  stateEl.textContent = "当前: " + modeTxt;
-  if (st.mode === "manual" && st.speed != null) {
-    $("fan-speed").value = st.speed;
-    $("fan-speed-val").textContent = st.speed + "%";
-    setFanManualVisible(true);
+
+  // 刚下发、板子尚未跟上时以期望值为准，避免「点了应用又被旧值刷回去」
+  const expect = fanExpected
+    && (Date.now() - fanExpected.at) < FAN_EXPECT_TTL_MS ? fanExpected : null;
+  if (!expect) fanExpected = null;
+  const reconcile = (reported, expected) => {
+    if (reported == null) return expected;
+    // 转速按 step(5) 容差比较：板子可能按自己的档位取整
+    return Math.abs(Number(reported) - Number(expected)) <= 5 ? expected : reported;
+  };
+  const mode = expect && reconcile(st.mode === expect.mode ? st.mode : null, expect.mode)
+    ? expect.mode : st.mode;
+  const speed = expect && mode === "manual"
+    ? reconcile(st.mode === "manual" ? st.speed : null, expect.speed)
+    : st.speed;
+  if (expect && st.mode === expect.mode
+      && (expect.mode !== "manual" || Math.abs(Number(st.speed) - Number(expect.speed)) <= 5)) {
+    fanExpected = null;  // 板子已对齐，交回真实值
   }
-  if (st.commandable && st.mode !== "manual") setFanManualVisible(false);
+
+  const modeTxt = mode === "manual"
+    ? ("手动 · 风速 " + (speed != null ? speed + "%" : "?"))
+    : mode === "auto" ? "自动温控" : "未知";
+  stateEl.textContent = "当前: " + modeTxt;
+  setFanModeActive(mode === "manual" || mode === "auto" ? mode : null);
+
+  if (mode === "manual" && speed != null && !fanDirty) {
+    // 用户没在编辑时才回写滑块：手拖动中直接覆盖会让滑块「跳回去」
+    $("fan-speed").value = speed;
+    $("fan-speed-val").textContent = speed + "%";
+  }
+  // 自动温控下不暴露风速滑块（没有意义）；手动模式下始终显示
+  setFanManualVisible(mode === "manual");
 }
 
 function postFanAction(mode, value) {
   const payload = { mode };
   if (mode === "manual") {
     let v = parseInt(value != null ? value : $("fan-speed").value, 10);
+    // 不再静默兜底成 60：读不到值说明确实没拿到用户输入，按当前滑块值重读一次
+    if (isNaN(v)) v = parseInt($("fan-speed").value, 10);
     if (isNaN(v)) v = 60;
     payload.value = Math.max(0, Math.min(100, v));
   }
+  // 下发即锁定期望值：确认框/滑块显示的都是用户刚选的值，不被 15s 缓存冲回旧值。
+  // speed 用滑块值（手动/应用都走这里），保证「切手动」与「应用」口径一致。
+  fanExpected = {
+    mode: mode,
+    speed: mode === "manual" ? payload.value : null,
+    at: Date.now(),
+  };
+  fanDirty = false;
   (async () => {
     const r = await apiFetch("/api/fanboard/fan", {
       method: "POST",
@@ -1205,10 +1255,21 @@ function postFanAction(mode, value) {
       showModal("操作成功",
         (mode === "manual" ? ("已下发手动风速 " + payload.value + "%") : "已切换自动温控（主板内置）")
         + (data.task_id ? "\n任务 ID: " + data.task_id + "\n可在「最近任务」中查看进度。" : ""));
+      // 下发任务跑完再回读一次，拿到板子真实状态后撤销期望值（见 refreshFanState）
+      setTimeout(refreshFanState, 500);
+      if (data.task_id) {
+        setTimeout(() => {
+          if (fanExpected && (Date.now() - fanExpected.at) >= FAN_EXPECT_TTL_MS) {
+            fanExpected = null;
+          }
+          refreshFanState();
+        }, 4000);
+      }
     } else {
+      fanExpected = null;  // 下发失败：不要继续用注定不会实现的期望值
       showModal("操作失败", data.error || ("HTTP " + r.status));
+      setTimeout(refreshFanState, 500);
     }
-    setTimeout(refreshFanState, 500);
   })();
 }
 
@@ -1216,7 +1277,11 @@ function bindFanControl() {
   const speed = $("fan-speed");
   speed.addEventListener("input", () => {
     $("fan-speed-val").textContent = speed.value + "%";
+    fanDirty = true;           // 用户正在调：轮询别覆盖
+    fanExpected = null;        // 一旦手调，之前的期望值作废
   });
+  // 拖动结束（鼠标/触摸松开）才清 dirty：期间轮询一律不碰滑块
+  speed.addEventListener("change", () => { fanDirty = false; });
   $("fan-mode-auto").addEventListener("click", () => {
     askConfirm("切换自动温控",
       "将让 FanBoard 主板恢复内置温控，由主板按温度自动调速（之前手动设置的风速将失效）。确认执行？",
@@ -1252,7 +1317,11 @@ function renderVllmSwitch(data) {
   // 控制面板的引擎称谓与「控制是否可用」都来自服务目录的探测结果
   applyEngine(data && data.engine);
   renderServiceControlMode(data);
-  const models = (data && data.models) || [];
+  const models = ((data && data.models) || [])
+    // 辅助 unit（监控/看护类，如 dsv41-watchdog）不承载模型，不能出现在切换卡上。
+    // 后端 discover 已把它们从 models 里剔除并打上 auxiliary 标记；这里再兜一层，
+    // 防止旧版本后端/缓存把「模型未识别 · dsv41-watchdog.service」这种卡片画出来。
+    .filter((m) => m && !m.auxiliary);
   const active = models.find((m) => m.active === "active") || null;
   activeVllmModel = active ? (active.model || active.label || "") : null;
   if (active) {

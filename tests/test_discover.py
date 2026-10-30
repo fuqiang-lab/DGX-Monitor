@@ -219,6 +219,87 @@ def test_dedupe_models_keeps_unknown_enabled():
     assert rows["m3"]["enabled"] is True
 
 
+# ---------- 辅助 unit（看护/监控类）不得进「切换模型」列表 ----------
+
+# 真机 head 上被 `dsv41*` 通配顺带命中的看门狗服务：描述里带 "health watchdog"，
+# 启动链挖不到任何模型/容器 —— 它不是一个「模型」，更不是可切换的服务。
+WATCHDOG_UNIT = """\
+# /etc/systemd/system/dsv41-watchdog.service
+[Unit]
+Description=DeepSeek-V4.1-Flash 3x DGX Spark health watchdog (whole-cluster restart)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/dsv41-watchdog.sh
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def _watchdog_remote(**kw):
+    remote = FakeRemote(**kw)
+    remote.extra_units["dsv41-watchdog.service"] = WATCHDOG_UNIT
+    return remote
+
+
+def test_auxiliary_watchdog_unit_hidden_from_switch_list(monkeypatch):
+    """看门狗 unit 不能出现在按模型去重的切换列表里（用户报的那个 bug）。
+
+    它以前以「模型未识别 · dsv41-watchdog.service」的卡片出现在切换区，
+    让人以为可以「切换到该模型」。
+    """
+    remote = _watchdog_remote(active={"dsv41.service": "active"})
+    install(monkeypatch, remote)
+    c = discover.build_catalog(head(make_cfg()), SSH_CFG, make_cfg())
+    # units 视图仍然完整（诊断要看得到它），但带上 auxiliary 标记
+    by_unit = {u["unit"]: u for u in c["units"]}
+    assert "dsv41-watchdog.service" in by_unit
+    assert by_unit["dsv41-watchdog.service"]["auxiliary"] is True
+    # 切换列表里绝不能有它
+    units_in_models = {m["unit"] for m in c["models"]}
+    assert "dsv41-watchdog.service" not in units_in_models
+    # 真实推理服务不受影响
+    assert "dspark-0731-stage.service" in units_in_models
+    # 切换列表只由可切换 unit 组成：没有任何一个来自 auxiliary
+    aux = {u["unit"] for u in c["units"] if u.get("auxiliary")}
+    assert aux == {"dsv41-watchdog.service"}
+    assert not (aux & units_in_models)
+
+
+def test_auxiliary_detection_requires_no_model_and_keyword():
+    """判定口径：挖不到模型/容器 **且** 名字或描述命中看护关键字。
+
+    挖得到模型的 unit 一律不判辅助——宁可多显示，也不能把真服务藏掉。
+    """
+    assert discover._is_auxiliary_unit(
+        "dsv41-watchdog.service", "health watchdog", "", "") is True
+    assert discover._is_auxiliary_unit(
+        "dspark-monitor.service", "node monitor", "", "") is True
+    # 挖到了模型 → 不是辅助（哪怕名字像监控）
+    assert discover._is_auxiliary_unit(
+        "dsv41-watchdog.service", "health watchdog", "some-model", "") is False
+    # 挖到了容器 → 同理
+    assert discover._is_auxiliary_unit(
+        "dsv41-guard.service", "guard", "", "sglang_dsv41") is False
+    # 名字描述干净、只是暂时没挖到模型 → 保留（不能因为探测失败藏掉服务）
+    assert discover._is_auxiliary_unit(
+        "dspark-0731-stage.service", "DeepSeek 0731 service", "", "") is False
+
+
+def test_auxiliary_unit_can_be_promoted_by_config_override(monkeypatch):
+    """显式写进 config 服务表的 unit 视为用户承认它可切换 → 不判辅助。"""
+    cfg = make_cfg(services=[{"id": "wd", "label": "看门狗(手工声明)",
+                              "service": "dsv41-watchdog.service"}])
+    remote = _watchdog_remote()
+    install(monkeypatch, remote)
+    c = discover.build_catalog(head(cfg), SSH_CFG, cfg)
+    by_unit = {u["unit"]: u for u in c["units"]}
+    assert by_unit["dsv41-watchdog.service"]["auxiliary"] is False
+
+
 # ---------- 切换目标解析 ----------
 
 def test_resolve_switch_target_by_model_unit_and_unknown(monkeypatch):

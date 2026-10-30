@@ -525,6 +525,14 @@ footer { text-align: center; margin: 20px 0 10px; font-size: var(--fs-sm); color
 }
 .pc-fan-label { display: inline-flex; align-items: center; gap: 10px; font-size: var(--fs); }
 .pc-fan-label input[type=range] { width: 220px; }
+/* 当前生效的风扇模式（自动温控 / 手动）：由 refreshFanState() 按板子实际模式打标。
+   以前「手动」按钮写死 .btn.warn，自动温控下也一直橙着，用户以为当前是手动。 */
+.pc-actions .btn.is-active {
+  border-color: var(--accent); color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel-2));
+  box-shadow: 0 0 0 1px var(--accent) inset;
+}
+.pc-actions .btn.is-active::before { content: "● "; font-size: .75em; vertical-align: 1px; }
 #fanboard-state { font-weight: 400; }
 .pc-devices { display: grid; grid-template-columns: 1fr 1fr; gap: var(--pad-sm); }
 @media (max-width: 1000px) { .pc-devices { grid-template-columns: 1fr; } }

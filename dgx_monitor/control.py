@@ -289,6 +289,17 @@ def _catalog_units_pseudo(catalog: dict) -> list[dict]:
             for u in catalog.get("units", [])]
 
 
+def _switchable_units(catalog: dict) -> list[dict]:
+    """切换互斥的候选 unit：排除辅助 unit（监控/看护类，如 dsv41-watchdog）。
+
+    `discover` 已把它们标成 `auxiliary=True`（unit_pattern 是纯名字通配，会顺带
+    命中）。它们不承载模型，却会被切换流程当作「其它服务」stop —— 一次模型
+    切换就把整机看门狗停掉，且停不掉时还会把整个切换判失败。这里必须排除。
+    老目录（无 auxiliary 字段）不受影响，按原样返回。
+    """
+    return [u for u in catalog.get("units", []) if not u.get("auxiliary")]
+
+
 def vllm_status(cfg: dict, devices: list[dict], ssh_cfg: dict) -> dict:
     """自动发现目录（unit 清单 + 按模型去重列表 + 实时 /v1/models 档案）。
 
@@ -354,9 +365,14 @@ def vllm_switch(cfg: dict, devices: list[dict], ssh_cfg: dict,
     target_unit, err = discover.resolve_switch_target(catalog, target)
     if err:
         return None, err
-    units = catalog.get("units") or []
+    if target_unit.get("auxiliary"):
+        return None, (f"{target_unit['unit']} 是监控/看护类 unit，不承载模型，"
+                      f"不能作为切换目标")
+    units = _switchable_units(catalog)
     others = [u for u in units if u.get("unit") != target_unit["unit"]]
-    cleanup_cmd = container_cleanup_command(_catalog_units_pseudo(catalog), cfg)
+    # 容器兜底清理只看**可切换服务**的容器名：辅助 unit 没有容器，仍带上它的
+    # （空）名字也不会误删，但排除掉更安全——避免将来辅助 unit 带容器名时被清。
+    cleanup_cmd = container_cleanup_command(_catalog_units_pseudo({"units": units}), cfg)
     start_timeout = int(cfg.get("vllm", {}).get("start_timeout", 1500) or 1500)
     # 控制命令按各 unit 的授权情况分别生成（老服务走 systemd，新服务走自带脚本）
     auth_map = check_systemctl_auth(head_cfg, ssh_cfg,
