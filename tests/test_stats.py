@@ -386,3 +386,159 @@ def test_frontend_consumes_stale_and_engine_throughput():
     assert 'id="vllm-genthr"' in html, "index.html 缺少引擎自报速率参数框"
     charts = (root / "static" / "charts.js").read_text(encoding="utf-8")
     assert '"genthr"' in charts, "charts.js 的 VLLM_METRICS 缺少 genthr"
+
+# ---------- 计数器批量 flush：假 0 与历史值回退 ----------
+# 真机口径（SGLang deepseek-v4.1-flash）：num_running_reqs=1、gen_throughput
+# 42~76 tok/s 持续解码，但 sglang:generation_tokens_total 每 8~10s 才跳约 400。
+# 固定除 collect_interval 的差分因此大部分窗口是 0 —— 8 分钟 93 个样本里 76 个
+# 为 0 tok/s。下面这组测试锁死「窗口拉宽 + 历史值回退」两个改动。
+
+def _install_coarse_mocks(monkeypatch, clock, counter):
+    """counter: {"gen": 当前生成计数, "prompt": 当前输入计数, "running": 0/1}"""
+    monkeypatch.setattr("dgx_monitor.collector.ssh.run",
+                        lambda *a, **k: type("R", (), {"ok": False, "stdout": "",
+                                                       "stderr": "x", "returncode": 1})())
+    monkeypatch.setattr(app_mod.vllm_mod, "fetch_status", lambda *a, **k: {
+        "reachable": True, "health": 200, "version": "v1", "model": "m",
+        "source": "lan", "error": "", "ts": clock["t"],
+        "metrics": {"generation_tokens_total": counter["gen"],
+                    "prompt_tokens_total": counter["prompt"],
+                    "running": float(counter.get("running", 1)),
+                    "waiting": 0.0},
+    })
+    monkeypatch.setattr(app_mod.time, "time", lambda: clock["t"])
+
+
+def test_instant_rate_widens_window_across_counter_flush(monkeypatch, flask_app):
+    """计数器 10s 才 flush 一次时，5s 窗口不得把活跃解码算成 0。
+
+    真实速率 40 tok/s（每 10s 涨 400）。修复前 t=1005/1015 都会显示 0 tok/s，
+    用户看到的就是「一直在 0，偶尔蹦一下 40」，像采集坏了。
+    """
+    rt = app_mod.get_runtime()
+    clock = {"t": 1000.0}
+    counter = {"gen": 500.0, "prompt": 0.0, "running": 1}
+    _install_coarse_mocks(monkeypatch, clock, counter)
+
+    app_mod._tick()                       # 建基线
+    assert rt.state["vllm"]["gen_rate"] is None
+
+    clock["t"] = 1005.0                   # 未 flush：增量 0
+    app_mod._tick()
+    assert rt.state["vllm"]["gen_rate"] == 0.0
+    assert rt.state["vllm"]["gen_rate_hold"] is None   # 还没有过非零值
+
+    counter["gen"] = 900.0                # flush：400 tokens / 10s = 40 tok/s
+    clock["t"] = 1010.0
+    app_mod._tick()
+    v = rt.state["vllm"]
+    assert v["gen_rate"] == 40.0
+    assert v["gen_rate_hold"]["value"] == 40.0
+    assert v["gen_rate_hold"]["age_s"] == 0
+
+    clock["t"] = 1015.0                   # 又没 flush：本轮 0，但历史值在
+    app_mod._tick()
+    v = rt.state["vllm"]
+    assert v["gen_rate"] == 0.0
+    assert v["gen_rate_hold"] == {"value": 40.0, "age_s": 5}
+
+    # 基线在 1010，flush 发生在 1020：400 / 10s = 40（而不是 400/5=80）
+    counter["gen"] = 1300.0
+    clock["t"] = 1020.0
+    app_mod._tick()
+    assert rt.state["vllm"]["gen_rate"] == 40.0
+
+
+def test_instant_rate_idle_pushes_baseline_so_burst_is_not_diluted(
+        monkeypatch, flask_app):
+    """空闲期把基线推到当前：否则空闲 90s 后的第一波突发会被摊到整段空档。
+
+    修复前 t=1105 会算出 400/95s ≈ 4.2 tok/s（真实 80 tok/s），也就是「请求一来
+    反而显示一个极小的数」。
+    """
+    rt = app_mod.get_runtime()
+    clock = {"t": 1000.0}
+    counter = {"gen": 500.0, "prompt": 0.0, "running": 1}
+    _install_coarse_mocks(monkeypatch, clock, counter)
+
+    app_mod._tick()
+    counter["gen"] = 900.0
+    clock["t"] = 1010.0
+    app_mod._tick()
+    assert rt.state["vllm"]["gen_rate"] == 40.0
+
+    # 引擎空闲：计数不再增长，running=0
+    counter["running"] = 0
+    for step in (1015.0, 1020.0, 1025.0, 1030.0, 1100.0):
+        clock["t"] = step
+        app_mod._tick()
+    assert rt.state["vllm"]["gen_rate"] == 0.0
+    assert rt.state["token_stats"]["prev_gen_ts"] == 1100.0   # 基线时间被推到现在
+
+    # 新请求进来：t=1105 涨 400 → 80 tok/s（400/5s），不被空闲期摊薄
+    counter.update({"gen": 1300.0, "running": 1})
+    clock["t"] = 1105.0
+    app_mod._tick()
+    assert rt.state["vllm"]["gen_rate"] == 80.0
+
+
+def test_instant_rate_window_cap_rebaselines(monkeypatch, flask_app):
+    """引擎自报忙但计数器长期冻结时，窗口拉宽要有上限，不能越算越小。"""
+    rt = app_mod.get_runtime()
+    clock = {"t": 1000.0}
+    counter = {"gen": 500.0, "prompt": 0.0, "running": 1}
+    _install_coarse_mocks(monkeypatch, clock, counter)
+    app_mod._tick()
+
+    # interval=60（fixture 配置），上限 max(60*6, 60) = 360s：超过就重建基线
+    clock["t"] = 1000.0 + 400.0
+    app_mod._tick()
+    assert rt.state["vllm"]["gen_rate"] == 0.0
+    assert rt.state["token_stats"]["prev_gen_ts"] == 1400.0
+
+    counter["gen"] = 900.0                # 冻结很久后才 flush：只按 5s 摊
+    clock["t"] = 1405.0
+    app_mod._tick()
+    assert rt.state["vllm"]["gen_rate"] == 80.0
+
+
+def test_prefill_rate_has_hold_and_survives_stats_reset(monkeypatch, flask_app):
+    """prefill 速率同样要回退历史值；重置统计不得清掉差分基线与历史值。"""
+    rt = app_mod.get_runtime()
+    clock = {"t": 1000.0}
+    counter = {"gen": 500.0, "prompt": 0.0, "running": 1}
+    _install_coarse_mocks(monkeypatch, clock, counter)
+
+    app_mod._tick()
+    counter["prompt"] = 5000.0            # 5000 tokens / 10s = 500 tok/s
+    clock["t"] = 1010.0
+    app_mod._tick()
+    assert rt.state["vllm"]["prefill_rate"] == 500.0
+    assert rt.state["vllm"]["prefill_rate_hold"]["value"] == 500.0
+
+    client = flask_app.test_client()
+    assert client.post("/api/stats/reset", json={}).status_code == 200
+    ts = rt.state["token_stats"]
+    assert ts["last_prompt"] == 500.0              # 历史值保留
+    assert ts["prev_prompt_ts"] == 1010.0          # 差分基线保留
+
+    clock["t"] = 1015.0                   # 重置后下一轮速率不中断
+    counter["prompt"] = 5200.0            # 200 / 5s = 40
+    app_mod._tick()
+    assert rt.state["vllm"]["prefill_rate"] == 40.0
+
+
+def test_frontend_renders_hold_rate():
+    """前端契约：0 值必须回退到「≈历史值」，且看得出是历史值（is-hold）。"""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    js = (root / "static" / "app.js").read_text(encoding="utf-8")
+    assert "function renderRate(" in js, "缺少速率格渲染函数"
+    assert "gen_rate_hold" in js and "prefill_rate_hold" in js, \
+        "前端没有消费历史速率字段"
+    assert "is-hold" in js, "历史值没有可区分的样式类"
+    css = (root / "static" / "style.css").read_text(encoding="utf-8")
+    assert ".metric span.is-hold" in css, "style.css 缺少 .is-hold 样式"
+    html = (root / "static" / "index.html").read_text(encoding="utf-8")
+    assert 'data-vmetric="genrate" data-tip-sglang' in html, \
+        "生成速率缺少 SGLang 口径说明（计数器批量 flush）"

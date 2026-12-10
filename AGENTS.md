@@ -224,10 +224,25 @@ python -m pytest tests/          # 338 tests, all offline — no SSH/network nee
 - 前端禁止硬编码引擎名：标题/按钮/确认文案一律用 `ENGINE.label`（`app.js` 的
   `applyEngine()`）；指标名与口径说明用 `data-label-sglang` / `data-tip-sglang`
   属性按引擎切换。设置页、历史页同样按探测结果替换。
-- **token「生成速率」是采样窗口差分口径**（`_tick` 里相邻两轮 `generation_tokens_total`
-  增量 ÷ 间隔），窗口内没有解码产出（空闲/请求间歇/窗口盖住 prefill）时为 0 **属正常**，
-  与引擎日志的瞬时解码吞吐不是一回事。`genthr`（引擎自报 `sglang:gen_throughput`）
-  与它并列展示，供用户交叉验证「口径不同」还是「采集坏了」。
+- **token「生成速率」是计数器差分口径**（`_tick` → `app._instant_rate`：
+  `generation_tokens_total` 增量 ÷ 真实时间差），窗口内没有解码产出
+  （空闲/请求间歇/窗口盖住 prefill）时为 0 **属正常**，与引擎日志的瞬时解码吞吐
+  不是一回事。`genthr`（引擎自报 `sglang:gen_throughput`）与它并列展示，供用户
+  交叉验证「口径不同」还是「采集坏了」。
+- **窗口不能固定除 `collect_interval`**：SGLang 的 `sglang:generation_tokens_total`
+  按请求/批量 flush，实测（deepseek-v4.1-flash，`num_running_reqs=1`、
+  `gen_throughput` 42~76 tok/s 持续解码）计数器每 8~10s 才跳一次，5s 采样窗口
+  因此大部分落在两次 flush 之间 —— 真机上 8 分钟 93 个样本有 **76 个是 0 tok/s**，
+  看着像「没有请求」其实一直在解码。`_instant_rate` 的处理：计数器没动且引擎忙
+  （`running`/`waiting` > 0）→ **不动基线**，等下次 flush 后用拉宽窗口算真实均值；
+  计数器没动且引擎空闲 → 只把基线时间戳推到当前（否则空闲后的第一波突发会被
+  摊到整段空档上，显示成远小于真实的速率）；窗口超过 `interval×6`（下限 60s）
+  仍没动 → 重建基线。基线按计数器分开存（`prev_gen_ts` / `prev_prompt_ts`）。
+- **0 值要能回退到历史值，但必须看得出是历史值**：`_tick` 额外透出
+  `gen_rate_hold` / `prefill_rate_hold`（`{value, age_s}`，最近一次非零速率），
+  前端 `renderRate()` 在速率为 0 或缺失时显示 `≈N tok/s` + `.is-hold`（变暗斜体）
+  + tooltip 写明「N 秒前」。非 0 真值永远优先，历史值绝不覆盖实测。
+  `tests/test_stats.py` 锁死窗口拉宽、空闲基线前推、窗口上限、回退展示四点。
 - **`fetch_status` 超预算沿用上次结果时必须跳过 token 差分**（`vstatus["stale"]`）：
   超时分支是 `dict(prev)` 浅拷贝，`metrics` 是同一份冻结 dict，照常差分恒为 0——
   历史上这让面板长期显示「0 tok/s / 平均速率单调缩水」却仍报在线。stale 轮沿用

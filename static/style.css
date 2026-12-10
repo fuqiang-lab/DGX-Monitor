@@ -434,6 +434,9 @@ header h1 { font-size: var(--fs-xl); }
   display: block; font-size: var(--fs-sm); color: var(--muted); margin-bottom: 2px;
 }
 .metric span { font-size: var(--fs-lg); font-weight: 600; font-variant-numeric: tabular-nums; }
+/* 速率格显示的是「最近一次非零速率」而非当前实测（≈ 前缀 + 变暗 + 虚线）：
+   必须一眼能和实测值区分，否则历史值会被当成当前吞吐。 */
+.metric span.is-hold { color: var(--muted); font-weight: 500; font-style: italic; }
 .metric span[data-tip] {
   position: relative; cursor: help;
   border-bottom: 1px dotted color-mix(in srgb, var(--muted) 45%, transparent);

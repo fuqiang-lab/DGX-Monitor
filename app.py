@@ -601,6 +601,89 @@ def _submit_collect(collector, deadline: float) -> dict:
     return _collect_device(collector, timeout=max(3, int(remain - 1.5)))
 
 
+#: 计数器差分窗口最多拉宽的倍数（相对 collect_interval）与下限（秒）。
+#: 见 _instant_rate 的说明：SGLang 的 token 计数器按 ~10s 批量 flush，
+#: 5s 采样窗口经常抓空；窗口拉宽是唯一能拿到真实数值的办法，但要设上限，
+#: 否则「空闲很久后的一波突发」会被摊到整段空档上，显示成远小于真实的速率。
+_RATE_WINDOW_CAP_FACTOR = 6
+_RATE_WINDOW_CAP_MIN = 60.0
+
+
+def _engine_busy(metrics: dict) -> bool:
+    """引擎当前是否在真正干活（有请求在跑或在排队）。
+
+    只用于决定差分窗口要不要拉宽：忙的时候计数器没动是「还没 flush」，
+    空闲时没动就是真的没产出。取不到 running/waiting 时按空闲处理，
+    宁可把窗口缩回去，也不要拿一段空档去摊突发流量。
+    """
+    for key in ("running", "waiting"):
+        if metrics.get(key):
+            return True
+    return False
+
+
+def _instant_rate(ts: dict, key: str, total: float | None, now_t: float,
+                  interval: float, busy: bool) -> float | None:
+    """相邻两次采样的计数器差分求速率（tok/s），并把基线写回 ts。
+
+    **为什么不能只除 collect_interval**：SGLang 的
+    `sglang:generation_tokens_total` 是各请求的汇总计数器，引擎按约 10s 的
+    节奏批量 flush 一次（实测 deepseek-v4.1-flash：`num_running_reqs=1`、
+    `gen_throughput` 42~76 tok/s 持续解码，计数器却每 8~10s 才跳约 400）。
+    5s 采样窗口因此大部分落在两次 flush 之间，增量恒为 0 —— 实测 8 分钟
+    93 个样本里 76 个是 0 tok/s，看着像「没有请求」，实际一直在解码。
+
+    处理方式：
+    - 计数器没动且引擎在忙 → **不动基线**，等下一次 flush，用拉宽后的窗口
+      （增量 ÷ 真实时间差）算速率，得到的就是这段窗口的真实平均值；
+    - 计数器没动且引擎空闲 → 基线时间戳推到当前，避免空闲几分钟后的一波
+      突发被摊到整段空档上；
+    - 窗口超过 interval×6（下限 60s）仍没动 → 重新建基线，防止引擎自报忙
+      但计数器长期冻结时把速率越算越小。
+
+    key 取 "gen" / "prompt"，对应 ts 里的基线键 prev_<key> 与时间戳
+    prev_<key>_ts（两个计数器各自 flush，不能共用一个时间基线）。
+    """
+    base_key, ts_key = f"prev_{key}", f"prev_{key}_ts"
+    if total is None:
+        # 本轮没拿到计数（探测失败/指标缺失）：基线不动，恢复后窗口覆盖断档
+        return None
+    base, base_ts = ts.get(base_key), ts.get(ts_key)
+    if base is None or base_ts is None:
+        ts[base_key], ts[ts_key] = total, now_t
+        return None
+    delta = total - base
+    if delta < 0:
+        # 引擎重启致计数归零：重建基线，本轮无速率（不污染曲线）
+        ts[base_key], ts[ts_key] = total, now_t
+        return None
+    if delta == 0:
+        cap = max(float(interval) * _RATE_WINDOW_CAP_FACTOR, _RATE_WINDOW_CAP_MIN)
+        if not busy or (now_t - base_ts) > cap:
+            ts[ts_key] = now_t
+        return 0.0
+    dt = now_t - base_ts
+    ts[base_key], ts[ts_key] = total, now_t
+    return round(delta / dt, 2) if dt > 0 else None
+
+
+def _remember_rate(ts: dict, key: str, rate: float | None, now_t: float) -> None:
+    """记下最近一次非零速率（0 与 None 不覆盖），供面板空闲时回退展示。"""
+    if rate is None or rate <= 0:
+        return
+    ts[f"last_{key}"] = rate
+    ts[f"last_{key}_ts"] = now_t
+
+
+def _rate_hold(ts: dict, key: str, now_t: float) -> dict | None:
+    """取「最近一次非零速率」及其年龄（秒），供 _tick 透给前端。"""
+    val = ts.get(f"last_{key}")
+    at = ts.get(f"last_{key}_ts")
+    if val is None or at is None:
+        return None
+    return {"value": val, "age_s": max(0, int(now_t - at))}
+
+
 def _tick() -> None:
     """单轮采集。读取当前 runtime（PUT 配置后可能已被替换）。"""
     rt = get_runtime()
@@ -814,38 +897,28 @@ def _tick() -> None:
                         gen_avg = round(gen_dn / dt, 2) if dt > 0 else None
             else:
                 gen_dn = gen_avg = None
-            # 瞬时生成速率（tok/s）：相邻两次采样的计数差 / 时间差；vLLM 重启致
-            # 计数回退时跳过本样本（保持速率为 None），不污染曲线
-            prev_gen = ts.get("prev_gen")
-            prev_ts = ts.get("prev_ts")
-            gen_rate = None
-            if gen_total is not None and prev_gen is not None and prev_ts is not None:
-                dg = gen_total - prev_gen
-                ddt = now_t - prev_ts
-                if dg >= 0 and ddt > 0:
-                    gen_rate = round(dg / ddt, 2)
-            # prefill 输入速率（tok/s）：相邻两次采样 prompt_tokens_total 增量 / 时间差
-            # 语义：含前缀缓存命中在内的总输入 token 流速（真正 GPU prefill 口径见 local_compute）
-            prev_prompt = ts.get("prev_prompt")
-            prefill_rate = None
+            # 瞬时速率（tok/s）：计数器差分 ÷ 真实时间差。基线更新、窗口拉宽、
+            # 空闲/重启的处理全在 _instant_rate 里（SGLang 的 token 计数器按
+            # ~10s 批量 flush，固定除 collect_interval 会让活跃解码也常年显示 0）。
+            busy = _engine_busy(m)
             prompt_total = m.get("prompt_tokens_total")
-            if prompt_total is not None and prev_prompt is not None and prev_ts is not None:
-                dp = prompt_total - prev_prompt
-                dpt = now_t - prev_ts
-                if dp >= 0 and dpt > 0:
-                    prefill_rate = round(dp / dpt, 2)
-            # 基线只在拿到本轮计数时更新：metrics 瞬时缺失（探测失败）不清空
-            # 前值，恢复后的差分窗口覆盖断档期，速率曲线不丢样本
-            if gen_total is not None:
-                ts["prev_gen"] = gen_total
-            if prompt_total is not None:
-                ts["prev_prompt"] = prompt_total
+            gen_rate = _instant_rate(ts, "gen", gen_total, now_t, interval, busy)
+            prefill_rate = _instant_rate(ts, "prompt", prompt_total, now_t,
+                                         interval, busy)
+            # 最近一次非零速率：面板在 0 值/无样本时回退显示，避免一直挂 0 tok/s
+            _remember_rate(ts, "gen", gen_rate, now_t)
+            _remember_rate(ts, "prompt", prefill_rate, now_t)
+            # 兼容旧键：prev_ts 是「上一轮拿到计数的时间」，用于诊断与日志
             if gen_total is not None or prompt_total is not None:
                 ts["prev_ts"] = now_t
             vstatus["prefill_rate"] = prefill_rate
             vstatus["gen_total"] = gen_dn
             vstatus["gen_avg_tps"] = gen_avg
             vstatus["gen_rate"] = gen_rate
+            # 历史值（最近一次非零速率 + 年龄）：本轮是 0 或拿不到样本时，
+            # 前端显示它并标注「上次」，而不是把 0 tok/s 当成当前实测。
+            vstatus["gen_rate_hold"] = _rate_hold(ts, "gen", now_t)
+            vstatus["prefill_rate_hold"] = _rate_hold(ts, "prompt", now_t)
     head_cfg = vllm_mod.head_cfg_of(vllm_cfg, devices_cfg)
     head_id = head_cfg.get("id") if head_cfg else None
     if head_id and vstatus.get("reachable"):
@@ -1506,13 +1579,15 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         gen = (rt.state.get("vllm", {}).get("metrics", {}) or {}).get("generation_tokens_total")
         with _lock:
             prev = rt.state.get("token_stats", {})
-            rt.state["token_stats"] = {
-                "reset_ts": time.time(), "base_gen": gen,
-                # 保留瞬时速率采样基线：重置平均统计不影响速率曲线的连续性
-                # （prev_prompt 同理——漏了它会让 prefill 速率在重置后丢一轮）
-                "prev_gen": prev.get("prev_gen"), "prev_ts": prev.get("prev_ts"),
-                "prev_prompt": prev.get("prev_prompt"),
-            }
+            # 保留瞬时速率采样基线：重置平均统计不影响速率曲线的连续性。
+            # 用**整体拷贝 + 覆盖**而不是白名单重建：差分基线已经细到
+            # prev_<key> / prev_<key>_ts 与 last_<key>（最近一次非零速率），
+            # 白名单漏掉任何一个都会让重置后速率丢一轮或历史值被清空
+            # （历史上 prev_prompt 漏写就让 prefill 速率断过一个采样）。
+            ts = dict(prev)
+            ts["reset_ts"] = time.time()
+            ts["base_gen"] = gen
+            rt.state["token_stats"] = ts
             v = rt.state.setdefault("vllm", {})
             v["gen_total"] = None
             v["gen_avg_tps"] = None

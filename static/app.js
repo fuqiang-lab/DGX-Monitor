@@ -766,6 +766,42 @@ function renderServiceControlMode(data) {
 }
 
 /* ---------- vLLM 卡片 ---------- */
+/* 速率格渲染：真实差分值优先；为 0/缺失时回退「最近一次非零速率」。
+   后端 gen_rate 是「本轮窗口内的真实平均」，空闲时确实是 0——但用户的诉求
+   是「别一直挂 0，看不出这台机器到底能跑多少」，而 SGLang 的 token 计数器
+   按 ~10s 批量 flush，5s 采样窗口经常整段落空，连活跃解码也会显示 0。
+   所以 0 值回退到历史值，但必须**看得出是历史值**：
+   - 前缀 ≈、class is-hold 变暗、tooltip 写明「N 前」；
+   - 只在 rate 为 0/无样本时回退，非 0 的真值永远优先，绝不覆盖实测。 */
+function fmtAge(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return s + " 秒前";
+  if (s < 3600) return Math.round(s / 60) + " 分钟前";
+  return Math.round(s / 3600) + " 小时前";
+}
+
+function renderRate(id, rate, hold) {
+  const el = $(id);
+  if (!el) return;
+  const base = el.dataset.tipBase || el.getAttribute("data-tip") || "";
+  el.classList.remove("is-hold");
+  if (rate != null && !isNaN(rate) && rate > 0) {
+    el.textContent = fmtCount(rate) + " tok/s";
+    el.setAttribute("data-tip", base);
+    return;
+  }
+  if (hold && hold.value != null && !isNaN(hold.value)) {
+    el.textContent = "≈" + fmtCount(hold.value) + " tok/s";
+    el.classList.add("is-hold");
+    el.setAttribute("data-tip", "当前无解码产出（本轮采样窗口内计数无增量）："
+      + "显示最近一次非零速率 " + fmtCount(hold.value) + " tok/s（" + fmtAge(hold.age_s) + "）。"
+      + "带 ≈ 的数值是历史值，不是当前实测。口径：" + base);
+    return;
+  }
+  el.textContent = (rate != null && !isNaN(rate)) ? fmtCount(rate) + " tok/s" : "-";
+  el.setAttribute("data-tip", base);
+}
+
 function renderVllm(v) {
   // 引擎（vLLM / SGLang）由后端探测：先按它刷新全站称谓，再渲染指标
   applyEngine(v && v.engine);
@@ -803,8 +839,10 @@ function renderVllm(v) {
   $("vllm-waiting").textContent = m.waiting != null ? fmtCount(m.waiting) : "-";
   $("vllm-prompt").textContent = fmtCount(m.prompt_tokens_total);
   $("vllm-gentotal").textContent = fmtCount(v.gen_total);
-  /* 瞬时速率直接复用后端 tick 内算好的 gen_rate，前端不再二次差分 */
-  $("vllm-genrate").textContent = (v.gen_rate != null) ? fmtCount(v.gen_rate) + " tok/s" : "-";
+  /* 瞬时速率直接复用后端 tick 内算好的 gen_rate，前端不再二次差分。
+     引擎空闲或计数器这轮还没 flush 时会拿到 0：此时回退显示「最近一次非零
+     速率」并标注时间（≈ + is-hold 变暗），而不是把 0 tok/s 一直挂在那里。 */
+  renderRate("vllm-genrate", v.gen_rate, v.gen_rate_hold);
   $("vllm-genavg").textContent =
     (v.gen_avg_tps != null && !isNaN(v.gen_avg_tps)) ? fmtCount(v.gen_avg_tps) + " tok/s" : "-";
   /* 引擎自报速率（SGLang 的 gen_throughput gauge；vLLM 无此指标显示 -）：
@@ -812,7 +850,7 @@ function renderVllm(v) {
      口径与窗口不同（窗口均值 vs 引擎近窗瞬时），不是采集坏了 */
   $("vllm-genthr").textContent =
     (m.gen_throughput != null && !isNaN(m.gen_throughput)) ? fmtCount(m.gen_throughput) + " tok/s" : "-";
-  $("vllm-prefill").textContent = v.prefill_rate != null ? fmtCount(v.prefill_rate) + " tok/s" : "-";
+  renderRate("vllm-prefill", v.prefill_rate, v.prefill_rate_hold);
   $("vllm-kvcache").textContent = m.kv_cache_pct != null ? fmtCount(m.kv_cache_pct) + " %" : "-";
   $("vllm-gpucache").textContent = m.gpu_cache_pct != null ? fmtCount(m.gpu_cache_pct) + " %" : "-";
   $("vllm-prefixh").textContent = m.prefix_hit_rate != null ? fmtCount(m.prefix_hit_rate) + " %" : "-";
