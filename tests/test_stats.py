@@ -542,3 +542,53 @@ def test_frontend_renders_hold_rate():
     html = (root / "static" / "index.html").read_text(encoding="utf-8")
     assert 'data-vmetric="genrate" data-tip-sglang' in html, \
         "生成速率缺少 SGLang 口径说明（计数器批量 flush）"
+
+# ---------- 标题行的「当前加载模型」----------
+# 需求：在推理服务卡片标题「SGLang 服务 ● 运行中 SGLang」右侧显示当前加载的模型。
+# 模型名只由后端给（vllm.model，fetch_status 用 /v1/models 首个 id 覆盖配置旧值），
+# 前端不自查；服务不可达时该值只是配置记录，必须标「未运行」以免被当成实测。
+def test_index_has_svc_model_next_to_badge():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "static" / "index.html").read_text(encoding="utf-8")
+    assert 'id="svc-model"' in html, "index.html 缺少当前加载模型展示格"
+    # 必须紧跟运行状态 chip（● 运行中）与引擎 tag 之后，且在同一 panel-title 内
+    title = html[html.index('id="svc-engine-title"'):html.index('id="vllm-metrics-note"')]
+    assert 'id="vllm-badge"' in title and 'id="svc-model"' in title
+    assert title.index('id="vllm-badge"') < title.index('id="svc-model"'), \
+        "模型展示格必须在运行状态右侧"
+
+
+def test_app_js_renders_svc_model_from_backend_field():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    js = (root / "static" / "app.js").read_text(encoding="utf-8")
+    assert "function renderSvcModel(" in js, "缺少模型展示格渲染函数"
+    body = js[js.index("function renderSvcModel("):]
+    body = body[:body.index("\nfunction ")]
+    assert 'v.model' in body or "(v && v.model)" in body, \
+        "模型名必须取自后端的 vllm.model，前端不得自行推断"
+    assert "未运行" in body, "服务不可达时必须标明配置里的模型并非正在运行"
+    assert 'renderSvcModel(v)' in js, "renderVllm 没有调用模型渲染函数"
+    css = (root / "static" / "style.css").read_text(encoding="utf-8")
+    assert ".svc-model" in css, "style.css 缺少长模型名的截断样式"
+
+
+def test_svc_model_click_copies_id():
+    """标题行的模型名点击即复制：LAN 上跑的是 http://，navigator.clipboard 不可用，
+    必须有 execCommand 兜底；复制失败要弹窗把模型名摆出来而不是静默无反应。"""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    js = (root / "static" / "app.js").read_text(encoding="utf-8")
+    assert "function copyText(" in js, "缺少剪贴板封装"
+    assert "execCommand" in js, "http 场景下剪贴板不可用，缺少兜底复制"
+    assert "navigator.clipboard" in js, "未优先使用 navigator.clipboard"
+    assert "function bindSvcModelCopy(" in js, "模型格没有绑定点击复制"
+    assert "bindSvcModelCopy();" in js, "init() 没有调用点击复制绑定"
+    body = js[js.index("function bindSvcModelCopy("):]
+    body = body[:body.index("\nfunction ")]
+    assert "svcModelId" in body and "flashCopied" in body, \
+        "点击后应复制后端给的模型 id 并给反馈"
+    css = (root / "static" / "style.css").read_text(encoding="utf-8")
+    assert ".svc-model.is-copyable" in css, "style.css 缺少可复制态样式"
+    assert ".svc-model.is-copied" in css, "style.css 缺少复制成功反馈样式"

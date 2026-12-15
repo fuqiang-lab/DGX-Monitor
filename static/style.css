@@ -265,6 +265,16 @@ header h1 { font-size: var(--fs-xl); }
   font-size: var(--fs-lg); font-weight: 600;
 }
 .panel-sub { font-size: var(--fs-sm); color: var(--muted); }
+/* 标题行的当前模型名：模型 id 可能很长（org/repo 形式），允许截断而不是
+   把标题行挤换行；完整值在 title 里。 */
+.svc-model {
+  max-width: 24vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 有模型名时可点击复制：给手型与悬停高亮，复制成功短暂变绿做反馈 */
+.svc-model.is-copyable { cursor: pointer; }
+.svc-model.is-copyable:hover { color: var(--text); text-decoration: underline dotted; }
+.svc-model.is-copied { color: var(--ok); }
+@media (max-width: 900px) { .svc-model { max-width: 40vw; } }
 .panel-body { display: grid; gap: var(--pad-sm); }
 /* 设备详情：用 CSS 多列做「密排」。
    原先的三列 grid 会按行对齐，高矮不一的卡片会在右侧留下大片空白

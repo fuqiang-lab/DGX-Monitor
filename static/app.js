@@ -802,6 +802,94 @@ function renderRate(id, rate, hold) {
   el.setAttribute("data-tip", base);
 }
 
+/* 标题行的「模型 xxx」：数据只来自后端 vllm.model。
+   空值不显示「-」而是「未知」——用户看这行是为了确认加载的是哪个模型，
+   "-" 与 "未知" 语义不同（前者像没取到，后者是确实没识别出来）。
+
+   点击整格即复制模型 id（填进客户端配置时最常要的就是这串）。 */
+let svcModelId = "";
+
+function copyText(text) {
+  // navigator.clipboard 只在安全上下文（https / localhost）可用；仪表盘常年
+  // 跑在 LAN 的 http:// 上，所以必须有 execCommand 兜底，否则点了没反应。
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text)
+      .then(() => true).catch(() => legacyCopy(text));
+  }
+  return Promise.resolve(legacyCopy(text));
+}
+
+function legacyCopy(text) {
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+function flashCopied(el, text) {
+  // 成功给短反馈（改文本 1.2s，之后由下一轮 poll 自然还原）；失败弹窗
+  // 把模型名摆出来，让用户自己选中复制——静默失败等于什么也没做。
+  copyText(text).then((ok) => {
+    if (ok) {
+      el.classList.add("is-copied");
+      setTimeout(() => el.classList.remove("is-copied"), 1200);
+    } else {
+      showModal("复制失败", "请手动复制模型 id：\n" + text);
+    }
+  });
+}
+
+function renderSvcModel(v) {
+  const el = $("svc-model");
+  if (!el) return;
+  const model = ((v && v.model) || "").trim();
+  svcModelId = model;
+  const apiProfile = ((v && v.models) || [])[0] || null;
+  const live = !!(v && v.reachable && model);
+  let txt;
+  if (!model) {
+    txt = "模型 未知";
+  } else if (live) {
+    txt = "模型 " + model + "（点击复制）";
+  } else {
+    // 不可达时 model 只是配置里的旧记录，不能当成当前加载的
+    txt = "模型 " + model + "（未运行）";
+  }
+  el.textContent = txt;
+  el.classList.toggle("is-copyable", !!model);
+  const tips = [];
+  if (apiProfile && apiProfile.root) tips.push("检查点路径 " + apiProfile.root);
+  if (apiProfile && apiProfile.max_model_len) {
+    tips.push("上下文 " + fmtCtxLen(apiProfile.max_model_len) + " tokens");
+  }
+  if (!live) {
+    tips.push(model ? "服务未运行，显示的是配置记录的模型"
+      : "服务未运行，配置里也没有模型名");
+  }
+  if (model) tips.push("点击复制模型 id：" + model);
+  el.title = (tips.length ? tips.join(" · ") : "当前加载的模型")
+    + (ENGINE.id === "unknown" ? "" : "（" + ENGINE.label + "）");
+}
+
+function bindSvcModelCopy() {
+  const el = $("svc-model");
+  if (!el) return;
+  el.addEventListener("click", () => {
+    if (!svcModelId) return;
+    flashCopied(el, svcModelId);
+  });
+}
+
 function renderVllm(v) {
   // 引擎（vLLM / SGLang）由后端探测：先按它刷新全站称谓，再渲染指标
   applyEngine(v && v.engine);
@@ -809,9 +897,13 @@ function renderVllm(v) {
   badgeEl.className = "chip " + (v.reachable ? "is-ok" : "is-danger");
   badgeEl.textContent = v.reachable ? "● 运行中" : "○ 不可用";
 
-  /* 注：「模型（运行中）」与「版本」两个展示格已按需求从卡片移除。
-     运行中的模型信息仍可在控制面板的「当前运行：…」与模型切换卡中看到，
-     v.models / v.version 由后端继续返回，此处不再渲染。 */
+  /* 当前加载的模型：显示在标题行「● 运行中」右侧。
+     模型名与引擎名一样由后端 /api/overview 的 vllm.model 给出
+     （fetch_status 用 /v1/models 首个 id 覆盖配置旧值），前端不自查。
+     不可达时 model 仍是配置里的记录值，必须标「未运行」以免误读成实测。 */
+  renderSvcModel(v);
+
+  /* 注：「版本」展示格已按需求从卡片移除，v.version 由后端继续返回，此处不再渲染。 */
 
   /* 指标不可用要明说原因：SGLang 默认不暴露 /metrics（需 --enable-metrics），
      否则满屏 "-" 用户只会以为面板坏了，实际是服务端没开指标。 */
@@ -1518,6 +1610,7 @@ function bindActions() {
 /* ---------- 启动 ---------- */
 async function init() {
   bindThemeNav();
+  bindSvcModelCopy();
   const cfg = await fetchJson("/api/config");
   if (cfg && !cfg.error) {
     window.__cfg = cfg;

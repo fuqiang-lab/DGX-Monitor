@@ -44,6 +44,10 @@
     <div class="panel-title">🧠 <span id="svc-engine-title">推理服务</span>
       <span id="vllm-badge" class="chip">检测中…</span>
       <span id="svc-engine-tag" class="chip" title="实际探测到的推理引擎（vLLM / SGLang）">检测中</span>
+      <!-- 当前加载的模型：由 renderSvcModel 填，值来自 /api/overview 的 vllm.model
+           （fetch_status 用 /v1/models 首个 id 覆盖配置旧值）。不用 .chip，
+           长模型名靠 .svc-model 的 ellipsis 截断，完整值见 title。 -->
+      <span id="svc-model" class="panel-sub svc-model" title="当前加载的模型">模型 检测中…</span>
       <span id="vllm-metrics-note" class="chip hidden" title=""></span>
     </div>
     <div class="actions">
