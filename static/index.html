@@ -25,7 +25,9 @@
     </nav>
     <a class="btn" href="/history" style="font-size:13px;padding:4px 12px;">📀 历史</a>
     <a class="btn" href="/settings" style="font-size:13px;padding:4px 12px;">⚙ 设置</a>
-    <span id="model-info" class="muted"></span>
+    <!-- 模型名只显示在推理服务卡标题行（#svc-model）。此处原有的
+         「模型 xxx · 后端 http://…」已删除：同一信息两处显示，
+         且服务未运行时这里会长期停在「模型 未运行 ·」。 -->
     <span id="refresh-time" class="muted"></span>
   </div>
 </header>

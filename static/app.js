@@ -1431,14 +1431,8 @@ function bindFanControl() {
 }
 
 /* ---------- 控制面板：推理服务发现与切换（引擎无关） ---------- */
-let activeVllmModel = null;
 
-function updateModelInfo() {
-  const cfg = window.__cfg || {};
-  const v = cfg.vllm || {};
-  const modelTxt = activeVllmModel ? activeVllmModel : (v.model ? (v.model + "（未运行）") : "未运行");
-  $("model-info").textContent = "模型 " + modelTxt + " · 后端 " + (v.api_base || "-");
-}
+
 
 function renderVllmSwitch(data) {
   const wrap = $("vllm-svc-switch");
@@ -1453,7 +1447,6 @@ function renderVllmSwitch(data) {
     // 防止旧版本后端/缓存把「模型未识别 · dsv41-watchdog.service」这种卡片画出来。
     .filter((m) => m && !m.auxiliary);
   const active = models.find((m) => m.active === "active") || null;
-  activeVllmModel = active ? (active.model || active.label || "") : null;
   if (active) {
     const extra = [active.unit, active.container && ("容器 " + active.container)]
       .filter(Boolean).join(" · ");
@@ -1466,7 +1459,6 @@ function renderVllmSwitch(data) {
   }
   if (models.length === 0) {
     wrap.appendChild(el("div", "pc-note muted", (data && data.error) || "未发现可用模型/服务"));
-    updateModelInfo();
     return;
   }
   models.forEach((m) => {
@@ -1506,7 +1498,6 @@ function renderVllmSwitch(data) {
     card.appendChild(btn);
     wrap.appendChild(card);
   });
-  updateModelInfo();
 }
 
 async function refreshVllmServices() {
@@ -1514,7 +1505,6 @@ async function refreshVllmServices() {
   let data = null;
   if (r && r.ok) data = await r.json().catch(() => null);
   renderVllmSwitch(data || { models: [], error: "读取失败" });
-  updateModelInfo();
 }
 
 function postModelSwitch(m) {
@@ -1615,7 +1605,6 @@ async function init() {
   if (cfg && !cfg.error) {
     window.__cfg = cfg;
     window.__collectInterval = cfg.collect_interval || window.__collectInterval;
-    $("model-info").textContent = "模型 探测中… · 后端 " + ((cfg.vllm || {}).api_base || "-");
     applyVllmVisibility();
   }
   bindActions();

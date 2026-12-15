@@ -592,3 +592,19 @@ def test_svc_model_click_copies_id():
     css = (root / "static" / "style.css").read_text(encoding="utf-8")
     assert ".svc-model.is-copyable" in css, "style.css 缺少可复制态样式"
     assert ".svc-model.is-copied" in css, "style.css 缺少复制成功反馈样式"
+
+
+def test_header_model_info_removed():
+    """页头右上角的「模型 xxx · 后端 http://…」已删除：模型名只在推理服务卡标题行
+    （#svc-model）显示。旧那块在服务未运行时会长期停在「模型 未运行 ·」，尾巴还
+    挂个空分隔符，属于重复且会误导的展示。"""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "static" / "index.html").read_text(encoding="utf-8")
+    js = (root / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'id="model-info"' not in html, "index.html 里又出现了页头模型展示格"
+    assert "updateModelInfo" not in js, "app.js 里还留着已无人调用的 updateModelInfo"
+    assert "model-info" not in js, "app.js 仍在往已删除的 model-info 写内容（会 NPE）"
+    assert "activeVllmModel" not in js, "activeVllmModel 已无消费方，不应保留死变量"
+    # 模型名仍要有一个显示位：卡片标题行
+    assert 'id="svc-model"' in html, "删除页头显示后，卡片标题行的模型展示格不能一起丢"
