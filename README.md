@@ -1,429 +1,117 @@
-# DGX Spark 集群监控仪表盘 (dgx-monitor)
+<div align="center">
+  <img src="assets/readme/hero.svg" width="100%" alt="示意图：Windows 管理主机上的 DGX Monitor，经 SSH 查看 DGX Spark 的 GPU、内存、推理引擎、告警与历史数据">
+</div>
 
-用于监控 DGX Spark Cluster 上的系统资源与推理服务（**vLLM / SGLang 自动识别**，当前部署为 SGLang + DeepSeek-V4.1-Flash），并支持远程控制（设备重启/关机、服务启停）。运行于 Windows 管理机，通过 SSH（paramiko 密码/密钥，兼容 NVIDIA Sync 免密回退）采集与控制。**支持任意数量的设备**（2 台及以上均可，添加/删除无需改代码）。
+# DGX Monitor
 
-## 功能
+**在 Windows 管理主机运行的 DGX Spark 监控面板。** Flask 提供界面与 API，SSH 从远程设备采集数据；在浏览器里查看系统资源、推理服务健康与历史指标，并在具备权限时执行运维操作。
 
-| 类别 | 内容 |
-|---|---|
-| 设备监控 | CPU/内存、GPU（温度/利用率/功耗/显存）、磁盘、网络速率（fabric 200GbE + WiFi）、硬件温度卡（CPU/GPU/SSD/网卡/WiFi，超阈值标红）、全量进程页（按设备动态分列，支持按 CPU/MEM 排序） |
-| 设备告警 | 页面顶部 sticky 横幅（标签页标题同步提示）：GPU 降频（温度/硬件保护/功耗墙）、OOM（NV_ERR_NO_MEMORY / 内核 OOM killer）、网络故障（默认路由/主网卡链路/IP）、硬件错误（Xid）、温度/内存/磁盘越限、设备离线；持续时长与「已恢复」状态由后端维护，阈值可在 `alerts` 配置 |
-| vLLM 监控 | `/health` 状态、版本、运行/等待请求数、prompt tokens 累计、生成/输入(prefill)速率、KV 占用、Prefix 缓存命中率、TTFT/E2E 延迟、容器状态、实时日志 |
-| 实时图表 | CPU/GPU 利用率、内存/硬盘使用率、GPU 功耗、fabric 与有线/WiFi 网络吞吐、设备温度、服务请求数与 **Token 生成速率**（tok/s）等曲线；设置页可勾选仪表盘显示哪些图表 |
-| 历史数据 | `/history` 页查询持久化指标（SQLite），设备/指标**均可多选**并按逗号分隔导出 CSV（多选作用于导出，查询取第一项）；`limit` 按每个「设备 × 指标」组合分别生效 |
-| 设备控制 | 一键关机/一键重启（先停服务 → 按 worker→head 顺序）、各设备单独重启/关机（需设备端电源免密 sudo） |
-| 服务控制 | **自动发现** head 机推理服务 systemd unit 与承载模型（启动链挖掘，无需手填），控制区按模型列出可切换项（互斥：共用 GPU 与 8888 端口，同刻仅一个）、启动/重启/停止（已授权走 `systemctl`、未授权回退服务自带 `svc.sh`，冷启动约 6-13 分钟，后台任务显示进度）；顶部卡片实时展示运行中模型的档案（id / 检查点路径 / 上下文长度，来自 `/v1/models`） |
-| FanBoard 风扇控制 | 直接调用板子局域网 HTTP API 下发**手动调速/自动温控**、读取实时风扇状态；并可把 A/B 状态经 `/api/fanboard/status` 供给板子轮询 |
-| 配置 | 内置配置页 `/settings`：运行时编辑主机地址/SSH 用户名密码/vLLM/图表显示等，保存后**热应用**（免重启） |
+> 以上为原创示意图，不是实际界面或实测数据截图。项目没有要求监控服务与 DGX 运行在同一台机器上：**界面在管理端，被监控的是远程 DGX Spark。**
 
-![系统截图](系统截图.jpeg)
+## 能看到什么
 
-## 快速开始
+- **设备资源**：CPU、内存、GPU 的温度／利用率／功耗／显存、磁盘、网络吞吐、板载温度与进程。界面提供仪表盘、设备列表、进程页与主题／密度切换。
+- **推理服务**：自动识别 vLLM 或 SGLang，查看引擎健康、版本、模型、运行与等待请求、Token 计数、生成与 prefill 速率、KV／Prefix 缓存、TTFT／E2E 等延迟及实时日志。需要引擎暴露指标时，面板会给出提示。
+- **告警与历史**：温度、内存、磁盘阈值，以及降频、OOM、硬件错误、网络和设备离线等状态；SQLite 保存历史，可查询并导出 CSV。
+- **远程操作**：任务式展示的启动／重启／停止、设备重启／关机，以及可选的 FanBoard 风扇控制。实际可用范围取决于远端配置与授权。
 
-```bash
-pip install -r requirements.txt
-# 从脱敏模板生成本地配置（config.json 含 SSH 密码/IP/API key，已被 .gitignore 排除不入库）
-cp config.example.json config.json    # 然后编辑填写你的设备/SSH/vLLM
-```
+管理端侧的界面是原生 JavaScript 与手写 SVG 迷你图，无前端构建步骤。采集端使用 SSH 连接复用、超时预算和批量写入；一轮未结束时会跳过重叠的采集周期。
 
-**启动器**（三个入口功能等价，任选其一；不带参数时进交互菜单，会先检测服务是否在运行）：
+## 从 Windows 开始
 
-| 入口 | 环境要求 | 用法 |
-|---|---|---|
-| `start.ps1` | Windows 自带 PowerShell + Python | `.\start.ps1`（**推荐**，不依赖 Git Bash） |
-| `dgx-monitor.cmd` | Git for Windows | 双击即可 |
-| `dgx-monitor.sh` | Git Bash / Linux | `./dgx-monitor.sh` |
-
-菜单会按当前状态给出**不同**选项：
-
-- **已在运行** → `1) 重启（后台）`　`2) 停止`　`3) 查看状态`
-- **未运行** → `1) 前台启动（占用终端）`　`2) 后台启动（可关闭窗口）`
+准备 Python 3、能访问 DGX Spark 的 SSH，以及 PowerShell。项目依赖见 `requirements.txt`（Flask、requests、Paramiko）。
 
 ```powershell
-# 也可以直接指定动作，不进菜单
-.\start.ps1 status          # 查看状态（0=在运行，3=未运行）
-.\start.ps1 start-bg        # 后台启动：进程脱离窗口，关掉终端也继续跑
-.\start.ps1 start-fg        # 前台启动（Ctrl+C 停止）
-.\start.ps1 restart         # 重启
-.\start.ps1 stop            # 停止
+pip install -r requirements.txt
+Copy-Item config.example.json config.json
+# 编辑 config.json：至少核对设备 SSH、推理服务地址与 auth.token
+.\start.ps1
 ```
 
-```bash
-# dgx-monitor.sh 用法完全一致
-./dgx-monitor.sh status
-./dgx-monitor.sh start-bg
-./dgx-monitor.sh stop
-```
+在 Git Bash 或 Linux 中可用 `cp config.example.json config.json` 与 `./dgx-monitor.sh` 启动。`config.json`、历史库和运行日志均被忽略，不要提交。
 
-日志写在 `.dgx-monitor.log`（每次启动会清空，便于定位本次失败原因），
-PID 记录在 `.dgx-monitor.pid`。两个文件都已被 `.gitignore` 排除。
-
-> **端口被占用怎么办**：启动器启动前会检查 `listen.port` 是否已被占用。
-> 若被占用，会直接拒绝启动并列出占用进程的 PID 与名字，同时打印失败原因，
-> **不会**假装启动成功。释放端口后重试即可。
->
-> **「PID 文件丢了但服务还在跑」**（手动 kill、异常退出后残留）：启动器的
-> `status` 会识别出游离进程并给出 PID，菜单也会给「停止/重启」而不是「启动」，
-> 避免又启一个撞端口。
-
-打开 `http://127.0.0.1:5000` 即可看到仪表盘。数据每 5 秒自动刷新（间隔由 `collect_interval` 决定）。
-
-> **采集性能**：一轮采集的耗时决定了面板的「新鲜度」。本项目做过针对性优化
-> （SSH 连接复用、SQLite 批量写入、前端请求合并），详见[性能与容量](#性能与容量)。
-> 若把 `collect_interval` 调得比单轮采集耗时还短，会持续丢轮次、面板反而更迟钝。
-
-## Docker 部署
-
-将监控服务容器化运行（推荐用于长期部署/开机自启），仓库内置完整 Docker 配置：
-
-| 文件 | 说明 |
-|---|---|
-| `Dockerfile` | 基于 `python:3.11-slim`，安装运行时依赖与 `openssh-client`（SSH 别名免密回退需要） |
-| `docker-compose.yml` | 端口映射、数据卷、config/SSH 挂载、时区、`restart: unless-stopped` 自启 |
-| `.dockerignore` | 排除 `config.json`（敏感）与运行产物，确保不入镜像 |
-| `docker-entrypoint.sh` | 容器入口：修正挂载 SSH 文件权限 + 合并 NVIDIA Sync 别名 |
-
-### 启动
-
-```bash
-cd dgx-monitor
-docker compose up -d --build    # 首次构建并后台启动
-```
-
-打开 `http://127.0.0.1:5000` 即可看到仪表盘（端口取 `config.json` 的 `listen.port`）。
-
-### 容器挂载与敏感信息
-
-- **`config.json` 不 COPY 进镜像**：含 SSH 密码/IP/API key，通过 `- ./config.json:/app/config.json` 运行时挂载（可写，设置页保存会写回热应用）；镜像内只有脱敏模板。
-- **历史数据持久化**：`- ./data:/app/data`，SQLite（`data/metrics.db`）落在宿主机，容器重建/重启不丢数据。
-- **SSH 免密回退**：宿主机 `~/.ssh` 只读挂载到 `/host-ssh`，NVIDIA Sync 配置
-  （`%LOCALAPPDATA%\NVIDIA Corporation\Sync\config`，含 `ssh_config` 与 `nvsync.key`）
-  只读挂载到 `/nvsync`。entrypoint 启动时将其复制到容器可写层 `/root/.ssh`、
-  修正权限（目录 700/私钥与 config 600，Windows 挂载默认 777 会被 OpenSSH 拒绝）、
-  并把 `DGX-Spark0x` 别名与 Windows 绝对路径重写为容器内路径——`alias` 免密模式开箱即用。
-- ⚠️ **compose 里必须用 `${USERPROFILE}/.ssh` 而不是 `${HOME}/.ssh`**：Docker Desktop
-  在 Windows 上**不设置 `HOME`**（PowerShell 里 `$HOME` 也常为空），`${HOME}/.ssh` 会被
-  解析成不存在的 `/.ssh` 而挂成一个空目录 → 容器内没有 `known_hosts` → 全部设备
-  `Host key verification failed`。entrypoint 另会写入 `Host *` +
-  `StrictHostKeyChecking accept-new` 作为兜底（与 paramiko 的 AutoAddPolicy 一致）。
-
-### 日常运维
-
-```bash
-docker compose up -d --build    # 构建并启动
-docker compose logs -f          # 查看日志
-docker compose restart          # 重启
-docker compose down             # 停止（数据保留在 ./data）
-docker compose ps               # 状态（含 HEALTHCHECK）
-```
-
-### 注意事项
-
-- **镜像加速**：Docker Hub 直连失败时，在 `~/.docker/daemon.json` 配置国内镜像加速器
-  （如 `https://docker.1ms.run`、`https://docker.m.daocloud.io`）后重启 Docker Desktop 再构建。
-- **环境变量依赖**：compose 中 `${USERPROFILE}` / `${LOCALAPPDATA}` 取自当前 Windows 用户，换机器/用户需相应调整。**不要用 `${HOME}`**（Windows 上通常为空，见上一条）。
-- 容器内固定监听 `0.0.0.0`（`app.py --host 0.0.0.0`），由 compose 映射到宿主机端口。
-
-## 配置说明 (config.json)
-
-配置页 `/settings` 可直接编辑并热应用；也可手动编辑 `config.json`：
-
-| 键 | 说明 |
-|---|---|
-| `listen.host/port` | 监听地址与端口（`127.0.0.1` 仅本机；`0.0.0.0` 局域网访问） |
-| `auth.token` | **API 认证令牌（可选但强烈建议）**。配置后所有 `/api/*` 需携带 `Authorization: Bearer <token>`；不配置则保持开放（仅建议本机/可信网络使用） |
-| `ssh` | SSH 连接超时、批量模式、命令超时 |
-| `collect_interval` / `history_points` | 采集间隔（秒）/ 历史点数。**间隔不要小于单轮采集耗时**（3 台设备实测一轮约 3~5s，Windows 本机无 SSH 复用时更接近 5s） |
-| `storage.db_path` | SQLite 持久化文件路径（默认 `data/metrics.db`） |
-| `storage.retention_days` | 历史保留天数：`0` = **永久保存（默认，会无限增长）**；建议改成 `30` 之类。按天清理过期行（分块提交，中断只回滚一小块）。**实测 3 台设备 / 5s 间隔约 71 万行/天（峰值 97 万）**，即约 0.7GB/月、8.4GB/年 |
-
-> ⚠️ `retention_days` 默认是 `0`（永久保存），长期运行会把磁盘吃满——
-> 曾经因此积到 **2.5GB / 3258 万行**。生产部署请显式设一个天数，
-> 或用 `python scripts/clean-metrics-db.py` 定期清理（含 `VACUUM` 回收空间）。
-| `dashboard.charts` | 仪表盘显示的图表 id 列表（缺省全部）。在设置页「📊 图表显示」勾选，保存后立即生效 |
-| `alerts` | 报警阈值（可选）：`enabled`（默认 true）、`gpu_temp_warn`/`gpu_temp_critical`（默认 85/90）、`cpu_temp_warn`/`cpu_temp_critical`（85/90）、`mem_warn`/`mem_critical`（97/99）、`disk_warn`/`disk_critical`（90/95）、`resolved_keep_s`（已恢复告警在横幅保留秒数，默认 180）。`warn` 必须小于 `critical` |
-| `devices[i]` | 每台设备（**可配置任意数量**）：`id`/`name`/`role`(head/worker)/`host`(IP)/`port`/`user`/`password`（留空=密钥免密）/`alias`(免密回退别名) |
-| `fanboard` | FanBoard 上报与控制（可选）：`enabled`/`base_url`(板子 HTTP 地址，默认 `http://fanboard-cdb4.local`)/`fan_id`(实际风扇，默认 fan1)/`timeout`/`poll_interval_s`/`device_map`(A/B 映射)/`thermal_defaults`(调速默认载荷) |
-| `vllm.api_base` | 推理服务 API 地址（head 机局域网 IP）；运行中模型的档案（id/root/上下文长度）实时取自 `/v1/models` |
-| `vllm.api_key` | API Key（/v1/* 鉴权，健康检查免鉴权） |
-| `vllm.head_device` | head 设备 id（控制/状态查询在此设备执行；未命中时自动回退第一个 `role=head` 的设备） |
-| `vllm.unit_pattern` | **自动发现**的 systemd unit 通配，支持**逗号分隔多个**（默认 `dspark-*,dsv41*`；head 机 `systemctl list-unit-files` 按此过滤）。命名不同的服务必须都列上，否则会漏掉真正在跑的那个 |
-| `vllm.engine` | 推理引擎：`auto`（默认，自动探测）/`vllm`/`sglang`。自动探测依据 `/metrics` 前缀 → `/get_server_info` 特征字段 → `/version` → 启动链镜像名；面板标题与指标口径据此显示 |
-| `vllm.services[]` | **可选覆盖层**：不再需要维护服务/模型清单（head 自动发现），仅当想覆盖某 unit 的展示字段（`label`/`description`/`container_name`/`model` 提示）时配置；每项 `service` 为 systemd 服务名（须带 `.service` 后缀），与发现的 unit 同名即命中。设置页保存不会删除该覆盖层 |
-
-> 模型/服务均为**自动探测**：候选服务 = head 机匹配 `unit_pattern` 的 systemd unit；
-> 每个 unit 承载的模型从启动链脚本（`--served-model-name` / `SERVED_MODEL_NAME` 等）尽力挖掘；
-> 运行中服务的模型档案以 `/v1/models` 实时响应为准。无需手填「当前运行模型」。
-> 同一模型 id 被多个服务承载时，切换自动选 active → default → enabled 优先的承载服务。
-> 旧单服务键（`model`/`service`/`container_name`）仍被兼容读取，仅用于回退/覆盖提示。
-
-**引擎无关（vLLM / SGLang）**：面板不假设跑的是 vLLM —— 实际引擎自动探测，
-卡片与控制面板的标题、按钮文案、指标口径说明全部按探测结果渲染。SGLang 的
-Prometheus 指标前缀是 `sglang:`（且需 `--enable-metrics` 才暴露 `/metrics`），
-两套前缀在 `dgx_monitor/vllm.py` 里映射到同一组输出键。
-
-**服务控制的三种方式**（`control.unit_control_plan` 自动选择）：
-
-1. unit 已配 sudo 免密 → `sudo systemctl {action} <unit>`
-2. 未配免密但 unit 目录里有自带脚本（如 `dsv41.service` 的 `svc.sh`）→
-   `cd <dir> && ./svc.sh {action}`（以服务用户身份执行，不需要 root）
-3. 两者都没有 → 面板禁用按钮并给出可直接执行的 sudoers 配置命令
-
-> `/metrics` 返回 404（SGLang 未开 `--enable-metrics`）时，卡片会显示
-> 「⚠ 指标未启用」并说明原因，而不是留下一片 `-`。
-
-**SSH 认证**（paramiko，支持通用 IP+用户名+密码）：
-- 配置了 `host` + `password` → 走 paramiko 密码认证
-- 配置 `key_file` → 走 paramiko 密钥
-- 均未配置但给了 `alias` → 回退系统 ssh 的 NVIDIA Sync 免密别名（兼容旧部署）
-
-> `config.json` 含敏感信息，已 `.gitignore` 排除**不入库**；仓库仅保留脱敏模板
-> `config.example.json`，克隆后 `cp config.example.json config.json` 填写。
-
-## 安全说明
-
-- **API 认证（可选）**：在 `config.json` 配置 `auth.token` 后，所有 `/api/*` 请求必须携带
-  `Authorization: Bearer <token>`。前端首次访问遇到 401 会提示输入令牌（存于
-  sessionStorage，关标签页即失效）。未配置 token 时保持兼容，仅建议本机使用。
-- **控制请求强制 JSON**：所有写操作（重启/关机/vLLM 启停/保存配置）必须以
-  `Content-Type: application/json` 提交；浏览器 form 编码提交会被拒绝（HTTP 415），
-  从根上阻断跨站请求伪造（CSRF）。
-- **凭据不回显**：`GET /api/config` 不回显 SSH 密码、`key_file` 路径与 vLLM API key，
-  仅返回「已配置」标志；设置页对应输入框留空 = 保持不变，填入新值才覆盖。
-
-## 权限要求
-
-1. **SSH 连接**：配 `host`+`password` 即可（paramiko）；或用 SSH 密钥/系统别名。
-2. **服务控制**：head 机配置 `/etc/sudoers.d/vllm`
-   （`systemctl start/stop/status/restart` 各服务 unit 与 `docker` 容器清理免密）。
-   未进 sudoers 的 unit（如 `dsv41.service`）若其目录自带 `svc.sh`，面板会自动改用
-   脚本直控（免 root）；两者都没有时按钮禁用并提示要执行的 sudoers 命令。
-3. **设备电源控制**：各设备配置 `/etc/sudoers.d/dgx-power`
-   （`systemctl reboot/poweroff` 免密）。未配置时面板按钮禁用并提示。
-
-   ```bash
-   # 各设备各执行一次（需 sudo 密码）：
-   ssh DGX-Spark01 'bash -s' < scripts/setup-dgx-power.sh
-   ssh DGX-Spark02 'bash -s' < scripts/setup-dgx-power.sh
-   #（按实际设备数量/别名逐台执行）
-   ```
-
-## 控制操作说明
-
-- 所有控制操作（重启/关机/停 vLLM）都会**真实执行**，前端有二次确认。
-- 页面最下方「🎛 设备控制」卡（默认折叠，点击展开）集中控制：
-  - **一键关机** / **一键重启**：先停止 vLLM → 再按 worker → head 顺序执行各设备
-  - **🧠 vLLM 模型切换**：控制卡列出 head 机**自动发现**的可用模型（含承载服务/容器/上下文长度），
-    标注当前运行项；「▶ 启动 / ↻ 重启 / ⏹ 停止」作用于当前运行或默认承载服务
-  - **各设备单独**重启 / 关机（带在线徽标与未授权禁用提示）
-- **切换模型**：点目标模型卡片会二次确认（提示先停当前服务、冷启动 6-13 分钟、服务中断），
-  系统自动执行「停其它承载服务 → 容器兜底清理（head + worker 经跳板）→ 启动目标并等待就绪」。
-  同一模型 id 被多个服务承载时只展示一个条目（自动选 active → default → enabled 优先的承载服务，
-  列表标注「承载 N 个服务」）。切换在后台线程执行，进度见「最近任务」；完成后页头模型名与
-  vLLM 卡片档案自动刷新（每 60s 低频重探服务目录）。
-- 设备重启/关机：自动先停 vLLM 再按 worker→head 顺序；重启后 systemd 自启恢复 vLLM。
-- 操作在后台线程执行，进度显示「最近任务」；vLLM 卡「📜 日志」查看实时输出。
-
-**「最近任务」卡片说明**：
-- 仅记录**控制操作**（vLLM 启动/重启/停止、设备重启/关机），纯监控/浏览不产生任务；
-  未执行过任何控制操作时卡片显示「暂无任务」属正常现象。
-- 设备重启/关机按钮在设备未安装电源免密 sudo（`scripts/setup-dgx-power.sh`）时显示
-  「未授权」并禁用，此时无法触发对应任务；vLLM 启停按钮不受此限制。
-- 任务状态为「进行中 / 完成 / 失败」，最多保留最近 50 条（前端展示前 12 条）。
-- 任务记录仅存于内存：进程重启（`dgx-monitor.sh restart`）后历史清空；
-  设置页保存配置（热应用）不会清空。
-- 设备卡片「🔍 进程」按钮：新窗口按设备动态分列查看各设备全部进程，点 CPU%/MEM% 表头排序。
-
-## FanBoard 风扇控制板（HTTP 方案①）
-
-FanBoard 板子已连入局域网，自带 **HTTP API**（无鉴权），基础地址用 mDNS 域名
-`http://fanboard-cdb4.local`（解析到板子 IP，如 192.168.0.101）。dgx-monitor
-**直接调用板子 HTTP API** 下发风扇调速、读取实时状态；上报仍可经
-`/api/fanboard/status` 被板子轮询。
-
-> 2025 实测确立的调速协议（来自控制页 XHR + 直连验证，非猜测）：
-> 调速 = `PUT /api/config/thermal`（草稿）→ `POST /api/actions/apply`（应用）。
-
-### 调速（已实测，硬件生效）
-
-`POST /api/fanboard/fan`（`{"mode":"manual"|"auto","value":0-100}`）→ 后台任务 →
-调用板子 HTTP API。状态读取：`GET /api/fanboard/fan`（读板子 `/api/realtime` 实测值）。
-
-- **手动 manual**：`PUT /api/config/thermal` body 含
-  `"fan_mode":"manual","manual_duty":{"fan1":N}`（N=0-100，只写实际接的风扇）。
-- **自动 auto**：`PUT ...` body 为 `"fan_mode":"auto"`（切回主板温控）。
-
-每次 `PUT` 都按 `thermal_defaults` 带上完整默认块（control_sources/weights/curves）。
-
-### `fanboard` 配置节
-
-```json
-"fanboard": {
-  "enabled": true,
-  "base_url": "http://fanboard-cdb4.local",  // 板子 HTTP 地址（mDNS，勿改 IP）
-  "fan_id": "fan1",                          // 实际接的风扇（fan1/fan2/fan3）
-  "timeout": 8,
-  "poll_interval_s": 3,                      // 后台刷新实时状态间隔
-  "device_map": {"spark01": "A", "spark02": "B"},
-  "thermal_defaults": {
-    "control_sources": {"core": true, "ds1": true},
-    "weights": {"core": 60, "ds1": 40},
-    "curves": {
-      "fan1": [ {"temp": 40, "duty": 30}, {"temp": 50, "duty": 60}, {"temp": 60, "duty": 100} ]
-    }
-  }
-}
-```
-
-前端：设备控制卡 →「🌬 FanBoard 风扇控制」面板（自动温控 / 手动滑动风速 + 应用，均有二次确认）。
-
-### 板子 HTTP API（已实测，无鉴权）
-
-| 端点 | 说明 |
-|---|---|
-| `PUT /api/config/thermal` | 写入温控草稿（mode/手动 duty/曲线） |
-| `POST /api/actions/apply` | 应用保存（`{"sections":["thermal"]}`） |
-| `GET /api/realtime` | 实时诊断（含 `fans[].mode/duty`、`hosts[]`） |
-| `GET /api/config/network` | WiFi / mDNS 配置 |
-| `GET /api/network/status` | 连接状态 / IP / hosts_bound |
-| `GET /api/config/hosts` | 板子去拉 DGX 状态的配置（host_a/host_b address/port/path） |
-
-### 上报（A/B 主机状态给板子）
-
-板子按其 `/api/config/hosts` 里配置的 `host_a/host_b` 地址去拉取 DGX 状态（默认
-`path=/api/status`）。dgx-monitor 提供 `/api/fanboard/status`，返回与
-`fanboard_agent.py` 兼容的 `{"type":"hosts","hosts":[...]}`。要让板子展示 A/B，
-把板子配置里的 `host_a.address` 填成 dgx-monitor 服务地址并匹配其 path。
-
-> ⚠️ **注意**：板子的 mDNS 域名只能在能解析 `.local`（mDNS）的环境访问。
-> 若 dgx-monitor 与板子不同网段/无法解析，可用 `base_url` 配成板子实际 IP
-> （如 `http://192.168.0.101`）；本项目按需求默认用域名 `http://fanboard-cdb4.local`。
-
-## 设备状态报警
-
-告警判定集中在 `dgx_monitor/alerts.py`，前端只把 `/api/overview` 的 `alerts`
-渲染成页面顶部横幅（`renderAlerts()`）。覆盖：
-
-| 类别 | 触发条件 | 级别 |
+| 入口 | 环境 | 用法 |
 |---|---|---|
-| GPU 降频 | `clocks_throttle_reasons`：温度 / 硬件保护 → 严重；功耗墙 → 注意 | critical / warn |
-| 温度 | GPU / CPU ≥ `*_temp_warn`（默认 85°C）→ 注意；≥ `*_temp_critical`（90°C）→ 严重 | warn / critical |
-| OOM | `NV_ERR_NO_MEMORY` 或内核 OOM killer 计数**本轮新增** > 0 | critical |
-| 内存 | 统一内存 / RAM ≥ `mem_warn`（97%）→ 注意；≥ `mem_critical`（99%）→ 严重 | warn / critical |
-| 磁盘 | 任一挂载点 ≥ `disk_warn`（90%）→ 注意；≥ `disk_critical`（95%）→ 严重 | warn / critical |
-| 网络 | 默认路由缺失、主网卡 `operstate=down`、主网卡无 IPv4 | warn / critical |
-| 硬件 | 内核 Xid / Hardware Error / mce 计数本轮新增 > 0 | critical |
-| 离线 | 连续 2 轮采集失败；认证/配置错误立即告警 | critical |
+| `start.ps1` | Windows PowerShell + Python，**推荐** | `.\start.ps1` |
+| `dgx-monitor.cmd` | Git for Windows，可双击 | `.\dgx-monitor.cmd` |
+| `dgx-monitor.sh` | Git Bash / Linux | `./dgx-monitor.sh` |
 
-几个刻意的口径：
+不带参数会进入菜单：运行中可重启／停止，未运行可前台／后台启动。也可直接指定动作：
 
-- **单轮超时不告警**：与设备卡片的「⏱ 重试中」一致，mDNS/链路抖动一次就弹
-  横幅会让告警失去意义；连续 2 轮失败（`status.state == "offline"`）才报。
-- **OOM / Xid 看增量**：内核计数自开机以来累计，直接拿累计值告警会让一次历史
-  事件永远挂着横幅；`DeviceCollector` 负责差分，首次采样只建基线。
-- **内存阈值贴合 DGX Spark**：统一内存就是显存，权重常驻后 95~96% 是常态，
-  所以 97% 才提示，不按通用 Linux 的 90%。
-- 横幅上的「×」只静音**本次会话**中的该条告警；同一条告警恢复后再次出现会
-  重新展示（标识里带 `firstSeen` / `resolvedAt`）。已恢复条目保留
-  `resolved_keep_s` 秒后自动消失。
+```powershell
+.\start.ps1 status      # 0 = 在运行，3 = 未运行
+.\start.ps1 start-bg    # 后台启动
+.\start.ps1 start-fg    # 前台启动；Ctrl+C 停止
+.\start.ps1 restart
+.\start.ps1 stop
+```
 
-## 性能与容量
+启动器同时检查 PID、回环探活和残留进程，避免把端口占用误判成已启动。PID 与日志分别位于 `.dgx-monitor.pid`、`.dgx-monitor.log`；日志每次启动会覆盖，不做轮转。
 
-面板的「数据更新慢 / 数值不准」几乎都出在**一轮采集没跑完下一轮就开始了**。
-下面是真机实测的耗时构成与已做的优化，**改动采集/存储/图表相关代码前请先看这一节**。
+默认打开 **<http://127.0.0.1:5000>**，按 `collect_interval`（默认 5 秒）刷新。也可以直接运行 Flask 入口：
 
-### 一轮采集的耗时构成（3 台设备实测）
+```powershell
+python app.py --config config.json --host 127.0.0.1 --port 5000
+```
 
-| 环节 | 耗时 | 说明 |
-|---|---|---|
-| SSH **握手** | **~1.1s / 次** | 最主要的固定成本：`echo ok` 1.13s、`nvidia-smi` 1.18s、`df` 1.21s——**命令本身几乎不耗时** |
-| 远端脚本**执行** | ~0.87s | 整条探测脚本在设备上真正跑的时间 |
-| SQLite 写入 | 167ms → **1.9ms** | 优化前逐条 commit，优化后单事务批量 |
+用 `--config` 指定其他配置文件，或通过 `DGX_MONITOR_CONFIG` 环境变量覆盖配置路径。
 
-> 注：横跨三台设备的单轮总耗时 ≈ 各设备并行，取最慢的那台（实测 head 机较重）。
+## 配置你的部署
 
-### 已做的四项优化
+`config.example.json` 是可复制的起点，**其中的地址、密钥和设备名都是样例**。`node01`（head）与 `node02`（worker）只是两台机器的示例拓扑；`devices` 可增减到任意数量，不需要改代码。
 
-| # | 优化 | 位置 | 实测效果 |
-|---|---|---|---|
-| 1 | **SSH 连接复用**（paramiko 常驻连接池 + 系统 ssh 的 `ControlMaster`） | `dgx_monitor/ssh.py` | 机制验证 **9.1×**：5 次独立调用 11.40s → 合并等效 1.26s |
-| 2 | **SQLite 批量写入**（`append_many`，单事务单 commit） | `dgx_monitor/store.py`、`app.py` | **90×**：1.84ms/行 → 0.02ms/行；每轮节省 ~164ms |
-| 3 | **采集超时预算**（每台设备独立超时，不再无限等） | `app.py` `_tick()` | 一台卡死时 **35.5s → 受控在预算内**，其余设备照常刷新 |
-| 4 | **图表请求合并**（`/api/history/batch` 一次取回全部序列） | `app.py`、`static/app.js` | 每轮 **20 个 HTTP → 1 个** |
+- **设备与 SSH**：在 `devices[]` 中设置唯一的 `id`，以及 `name`、`role`、`mgmt_ip`、`host`、`port`、`user`；认证可用 `password` 或 `key_file`。Paramiko 路径使用 `host` 与密码／私钥；使用 SSH config 别名时，`alias` 必须与 `Host` 条目**逐字一致**（包括 `.local` 后缀）。若使用 NVIDIA Sync 生成的别名，可以直接沿用，不必在配置里写明文密码。
+- **推理服务**：`vllm.api_base` 指向推理 API，`vllm.api_key`、`vllm.head_device`、`vllm.unit_pattern` 与 `engine` 决定探测入口与引擎判定；`engine` 默认 `auto`，可显式指定 `vllm` 或 `sglang`。`vllm.services` 是可选的已知服务目录，用于维护服务名称、模型与 unit 等的对应关系。内置的模型／unit 切换按“同一时刻一个引擎”设计，假设各候选共用 GPU 与 8888 端口，不是并发调度多个引擎。
+- **采集与存储**：`collect_interval` 默认 5 秒；`history_points` 控制内存期历史点数（样例 600）；`storage.db_path`、`storage.retention_days` 控制 SQLite 路径与保留期。间隔应留出足够的采集时间，过短只会跳过更多轮次。
+- **告警**：`alerts` 可设置启用开关、CPU／GPU 温度、内存、磁盘的警告与严重阈值及恢复后保留时间。默认值见配置模板；不要为了“看着全绿”随意调高阈值。
 
-另外：`poll()` 在标签页不可见时空转，切回前台（`visibilitychange`）立即补刷一次。
+多数设置在 `/settings` 保存后热应用。**监听地址与端口由配置文件或启动参数管理，设置页不会修改它们**；要调整 `listen.host`／`listen.port`，请编辑 `config.json`（或使用启动参数），然后重启服务。保存会保留留空的密钥字段，接口也不会回传明文密钥。
 
-### ⚠️ Windows 上的重要限制
+## 认证与运行边界
 
-**第 1 项优化在 Windows 本机拿不到收益。** Windows OpenSSH 不支持 `ControlPath`
-（实测报 `getsockname failed: Not a socket`），代码里已按平台自动关闭。
-本机因此每轮仍要重新握手，单轮约 3~5s。
+当 `auth.token` 非空时，每个 `/api/*` 请求都必须携带完全匹配的 `Authorization: Bearer <token>`，否则返回 401；HTML 与静态资源本身不校验令牌。浏览器只在当前标签页的 `sessionStorage` 保存令牌，请使用足够长、足够随机的值，并确认设备可信。
 
-- **生产（Linux 容器）**：`ControlMaster` 生效，握手只做一次，收益最大。
-- **Windows 本机**：只剩第 2、4 项的收益（这两项与平台无关）。
-- 若你的设备在 `config.json` 里配了 `password` 或 `key_file`，则走 paramiko 连接池，
-  **Windows 上同样能复用**（不受上述限制）。
+空令牌假定服务只在可信本机使用。**需要从其他机器访问时，请先设置令牌并考虑在可信网络内使用 TLS 反向代理。** 这是 API 访问保护，不是用户账号／权限系统。所有 `/api/*` 写请求还要求 JSON 请求体，用于降低跨站请求风险。
 
-### 数据库维护
+`/api/config` 对密钥只返回存在性标记；保存时留空会保留旧值。重启后 SQLite 历史仍在，内存中的任务与控制状态不会保留。不要将真实配置、密钥、历史数据库或日志当作文档素材。
+
+## 可选：Docker 部署
+
+仓库提供 Dockerfile 与 Compose 配置，适合希望容器化运行的场景；普通 Windows 本地启动不需要它。先准备 `config.json`，再在仓库根目录执行：
 
 ```bash
-# 一次性清理：删除已下线设备的孤儿行 + 保留期外的过期行，然后 VACUUM 回收磁盘
-python scripts/clean-metrics-db.py
+docker compose up -d --build   # 构建并后台启动
+docker compose ps              # 查看状态
+docker compose logs -f         # 跟踪日志
+docker compose restart         # 重启
+docker compose down            # 停止并移除容器；宿主机 config/data 保留
 ```
 
-清库前建议先确认服务已停（否则会争锁），并检查库是否完好：
+镜像基于 `python:3.11-slim`，安装 OpenSSH 客户端；Compose 默认把宿主机 `5000` 映射到容器 `5000`，并挂载 `./config.json`（可写）、`./data`（SQLite）与只读的 `./static`。因此本地配置修改与历史数据留在宿主机。若用 NVIDIA Sync 的 SSH 别名，Compose 还只读挂载宿主机 `.ssh` 与 NVIDIA Sync 配置目录，入口脚本再复制到容器内可写位置、修正权限并改写别名路径。也可以采用密码或 `key_file` 认证；使用 `key_file` 时，私钥路径必须在容器内可读。
 
-```bash
-python -c "import sqlite3;print(sqlite3.connect('data/metrics.db').execute('PRAGMA quick_check').fetchall())"
+容器发布端口后即具有网络可达性：请设置强令牌，避免无令牌对外暴露。Compose 示例绑定固定端口，若同时修改容器监听端口，请保持端口映射一致。
+
+## 告警解读与历史维护
+
+内存阈值默认较高有实际原因：DGX Spark 的统一内存同时服务系统与 GPU，权重常驻后内存占用约 95%–96% 可以是正常状态。**空闲 VRAM 不等于空闲 RAM，GPU 利用率高本身也不等于故障。** 告警还区分设备降频、OOM 与硬件错误的增量等条件，并记录持续时间和恢复状态。
+
+单次采集超时只表示正在重试；连续两次采集失败才进入离线告警，认证或配置错误会立即失败。SGLang 未启用 `--enable-metrics` 时可能缺少推理指标，这不等于引擎不健康。面板的生成速率由请求计数器差分估算，和引擎自报的瞬时速率口径可能不同。告警横幅可暂不显示当前提示，但再次满足条件仍可能出现。
+
+在 `/history` 查询 SQLite 中持久化的指标并导出 CSV：查询按第一个选中设备显示，多选设备与指标作用于导出，导出条数按每个“设备 × 指标”组合分别计算。`storage.retention_days` 为 `0` 表示不限保留期；长期运行建议设置有限保留期，以免数据库持续增长。需要清理已有历史时，先停止写入并备份，再按 [scripts/clean-metrics-db.py](scripts/clean-metrics-db.py) 的说明处理，不要直接删除正在使用的数据库。
+
+## 可选：FanBoard 风扇控制
+
+只有实际连接并确认型号、设备映射与温控曲线后才启用 `fanboard`，否则将 `fanboard.enabled` 设为 `false`，不要配置对应控制。它通过板载局域网 HTTP API 读取风扇状态、下发手动调速或自动温控；相关采集脚本位于 `scripts/`。**手动调速与曲线的改动会影响真实散热**，应用前应确认设备对应关系，不要把示例温度、占空比和映射当作所有硬件的默认值。
+
+## 开发与验证
+
+```powershell
+python -m pytest tests/
 ```
 
-> **排障提示**：若清理脚本长时间无进展、或查询结果与记录数对不上，先跑上面这条
-> `quick_check`。索引损坏（报 `wrong # of entries in index`）会让「按条件查」和
-> 「按主键扫」得到不同结果，表现为数据莫名消失或删除空转。索引损坏但表完好时可
-> `REINDEX` 修复；确认数据可丢时直接删库重建（启动时自动重建表结构）。
+测试位于 `tests/`，使用离线模拟的 SSH 与临时配置。如果本机同时运行着会写入同一历史库的 Docker 实例，先执行 `docker compose down` 再跑完整测试，以免 SQLite 报 `database is locked`。项目没有前端构建或打包步骤，贡献时保持原生 JS／SVG 的风格，以及代码注释与 README 的中文约定。
 
-## 测试
-
-```bash
-python -m pytest tests/    # 解析逻辑 + API 路由 + 配置校验 单测（325 项，全部离线）
-```
-
-性能相关的回归护栏（改动上述四处前请确认它们仍绿）：
-`tests/test_ssh_pool.py`、`tests/test_collect_loop.py`、
-`tests/test_history_batch.py`、`tests/test_persist.py`。
-
-## 项目结构
-
-```
-dgx-monitor/
-├── app.py                    # Flask 入口（采集循环 + API + 静态页面）
-├── config.example.json       # 脱敏配置模板（config.json 不入库）
-├── dgx-monitor.sh            # 一键启动脚本（Git Bash，交互菜单）
-├── dgx-monitor.cmd           # Windows 启动器（cmd 双击，带 pause 防闪退）
-├── Dockerfile                # 容器镜像构建（python:3.11-slim + openssh-client）
-├── docker-compose.yml        # 容器编排（端口/数据卷/config/SSH 挂载）
-├── .dockerignore             # 构建上下文排除（敏感配置与运行产物）
-├── docker-entrypoint.sh      # 容器入口（SSH 权限修正 + NVIDIA Sync 别名合并）
-├── dgx_monitor/
-│   ├── runtime.py            # 可热重载的运行容器（配置热应用）
-│   ├── ssh.py                # SSH 执行（paramiko 常驻连接池 + 系统 ssh/ControlMaster 复用与回退）
-│   ├── collector.py          # 设备指标采集与解析（含硬件温度）
-│   ├── vllm.py               # vLLM /health /v1/models /metrics 监控（局域网直连 + SSH 兜底）
-│   ├── discover.py           # vLLM 服务/模型自动发现（systemd unit + 启动链挖掘 + 按模型去重）
-│   ├── control.py            # 电源/vLLM 控制（后台任务；切换目标由 discover 目录解析）
-│   ├── engine.py             # 推理引擎判定（vLLM / SGLang，唯一判定入口）
-│   ├── fanboard.py           # FanBoard 聚合上报 + 风扇调速（直连板子 HTTP API）
-│   └── store.py              # 历史指标环形缓冲 + SQLite 持久化（批量写、分块清理）
-├── static/                   # 前端（原生 JS + 手写 SVG sparkline，无图表库/无构建）
-│   ├── index.html            # 仪表盘主页
-│   ├── charts.js             # 图表清单（仪表盘显隐 & 设置页勾选共用）
-│   ├── settings.html/.js     # 配置页（编辑并热应用，含图表显示选项）
-│   ├── history.html/.js      # 历史数据查询与 CSV 导出（支持多设备/多指标）
-│   └── processes.html/.js    # 全量进程并排页（可排序）
-├── scripts/setup-dgx-power.sh
-├── scripts/clean-metrics-db.py         # 存量库清理（孤儿设备行 + 过期行 + VACUUM）
-├── scripts/fanboard-serial-capture.py  # FanBoard 串口离线抓帧探测（选装，root）
-├── scripts/fanboard-web-sniffer.js     # 配网页 XHR/fetch/WS 嗅探（选装，DevTools 粘贴）
-├── scripts/fanboard-protocol-probe-checklist.md # 探测协议的操作清单
-└── tests/                    # pytest 单测（325 项，全部离线）
-```
+- `app.py`：唯一 Flask 入口与 HTTP API。
+- `dgx_monitor/`：采集、SSH、推理引擎识别、告警、存储与控制。
+- `static/`：仪表盘、设备／进程、历史页、设置页及原生样式脚本。
+- `scripts/`：可选的 FanBoard 工具与历史库清理脚本。

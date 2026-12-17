@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="472" viewBox="0 0 1200 472" role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">DGX Monitor — 把 DGX 放在眼前</title>
+  <desc id="hero-desc">示意图：Windows 管理主机上的 Flask 仪表盘，经 SSH 连接 DGX Spark，查看 GPU、内存、推理服务与告警。不是实际界面截图。</desc>
+  <rect width="1200" height="472" rx="30" fill="#0f1420"/>
+  <rect x="1" y="1" width="1198" height="470" rx="29" fill="none" stroke="#2a3450" stroke-width="2"/>
+
+  <!-- Masthead -->
+  <g>
+    <rect x="68" y="44" width="42" height="42" rx="12" fill="#4f9cf9"/>
+    <rect x="80" y="54" width="18" height="13" rx="2.5" fill="none" stroke="#0f1420" stroke-width="2.4"/>
+    <path d="M84 74h10M89 67v7" fill="none" stroke="#0f1420" stroke-width="2.4" stroke-linecap="round"/>
+    <text x="124" y="73" fill="#84b9ff" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="700" letter-spacing="3.2">DGX MONITOR</text>
+  </g>
+  <g>
+    <rect x="960" y="44" width="172" height="42" rx="21" fill="#131b2b" stroke="#2a3450" stroke-width="1.5"/>
+    <circle cx="984" cy="65" r="4" fill="#f0a33c"/>
+    <text x="998" y="72" fill="#aab8cf" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="19" font-weight="500">README 示意图</text>
+  </g>
+
+  <!-- Headline -->
+  <text x="68" y="170" fill="#f2f5fb" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="64" font-weight="700">把 DGX 放在眼前。</text>
+  <text x="68" y="228" fill="#b7c5dc" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="400">从 Windows，看见每张 GPU 与推理服务</text>
+
+  <!-- A quiet circuit motif, echoing the SSH path below. -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M908 119h84l24 24h102" stroke="#2a3450" stroke-width="2"/>
+    <path d="M908 151h58l24 24h52" stroke="#2a3450" stroke-width="2"/>
+    <circle cx="1118" cy="143" r="5" fill="#3ecf7a" stroke="none"/>
+    <circle cx="1042" cy="175" r="5" fill="#4f9cf9" stroke="none"/>
+    <circle cx="908" cy="119" r="3.5" fill="#4f9cf9" stroke="none"/>
+    <circle cx="908" cy="151" r="3.5" fill="#7c89a3" stroke="none"/>
+  </g>
+
+  <!-- Flow: Windows console -> SSH -> DGX dashboard -->
+  <!-- Windows management host -->
+  <g>
+    <rect x="68" y="300" width="292" height="118" rx="17" fill="#1a2233" stroke="#2a3450" stroke-width="1.5"/>
+    <g fill="none" stroke="#6fb1ff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="89" y="325" width="40" height="27" rx="4"/>
+      <path d="M100 366h18M109 352v14"/>
+      <path d="M101 338l6-5 5 7 8-10" stroke="#3ecf7a" stroke-width="2.2"/>
+    </g>
+    <text x="144" y="349" fill="#edf2fb" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="600">Windows 管理主机</text>
+    <text x="144" y="381" fill="#92a2bd" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="19">Flask 仪表盘 · REST API</text>
+  </g>
+
+  <!-- SSH link -->
+  <g fill="none" stroke="#4f9cf9" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M372 347h27" stroke-dasharray="3 7"/>
+    <path d="M394 340l7 7-7 7" stroke="#6fb1ff"/>
+    <rect x="409" y="333" width="36" height="28" rx="4" stroke="#6fb1ff"/>
+    <path d="M427 347h0M429 347h0" stroke-width="5"/>
+    <path d="M445 347h8" stroke="#6fb1ff"/>
+    <path d="M453 340l7 7-7 7" stroke="#6fb1ff"/>
+    <path d="M468 347h27" stroke-dasharray="3 7"/>
+    <path d="M490 340l7 7-7 7" stroke="#6fb1ff"/>
+  </g>
+  <text x="398" y="316" fill="#8fbfff" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" letter-spacing="1.5">SSH</text>
+
+  <!-- DGX monitoring target -->
+  <g>
+    <rect x="508" y="300" width="624" height="118" rx="17" fill="#1a2233" stroke="#35547f" stroke-width="1.5"/>
+    <rect x="530" y="323" width="54" height="54" rx="13" fill="#131b2b" stroke="#2a3450" stroke-width="1.5"/>
+    <g stroke-linecap="round" stroke-linejoin="round">
+      <rect x="545" y="335" width="24" height="10" rx="2.5" fill="none" stroke="#6fb1ff" stroke-width="2.2"/>
+      <path d="M550 340h9" fill="none" stroke="#3ecf7a" stroke-width="2.2"/>
+      <path d="M545 349h24M545 363h24" fill="none" stroke="#40506d" stroke-width="2.2"/>
+      <circle cx="552" cy="363" r="1.6" fill="#f0a33c" stroke="none"/>
+      <circle cx="558" cy="363" r="1.6" fill="#4f9cf9" stroke="none"/>
+    </g>
+    <text x="606" y="349" fill="#edf2fb" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="600">DGX 监控面板</text>
+    <text x="606" y="381" fill="#92a2bd" font-family="Segoe UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="19">GPU · 内存 · 推理引擎 · 告警 · 历史</text>
+
+    <!-- Decorative telemetry bars: a diagram, not live readings. -->
+    <g>
+      <rect x="1000" y="331" width="100" height="8" rx="4" fill="#232d45"/>
+      <rect x="1000" y="331" width="68" height="8" rx="4" fill="#4f9cf9"/>
+      <rect x="1000" y="351" width="100" height="8" rx="4" fill="#232d45"/>
+      <rect x="1000" y="351" width="42" height="8" rx="4" fill="#3ecf7a"/>
+      <rect x="1000" y="371" width="100" height="8" rx="4" fill="#232d45"/>
+      <rect x="1000" y="371" width="80" height="8" rx="4" fill="#f0a33c"/>
+    </g>
+  </g>
+</svg>
