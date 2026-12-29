@@ -54,15 +54,25 @@ _GAUGE_KEYS = {
     # SGLang 的 token_usage / cache_hit_rate 是 0~1 比率，见 parse_metrics 的换算
     "sglang:token_usage": "token_usage",
     "sglang:cache_hit_rate": "cache_hit_rate",
+    # ---- spark-engine（自研引擎，HTTP 端兼容 vllm: 子集 + glm53_* 自有指标）----
+    "glm53_engine_stats_up": "engine_stats_up",
+    "glm53_requests_total": "glm53_requests_total",
+    "glm53_kv_active_tokens": "kv_active_tokens",
+    "glm53_kv_budget_tokens": "kv_budget_tokens",
 }
 _HISTOGRAM_SUM = {
     "vllm:time_to_first_token_seconds_sum": "ttft_sum",
     "vllm:e2e_request_latency_seconds_sum": "e2e_sum",
     # 每输出 token 耗时（解码吞吐的反向指标，越小越好）
     "vllm:time_per_output_token_seconds_sum": "tpot_sum",
+    # 新版 vLLM / spark-engine 用 inter_token_latency_seconds 表示同一口径
+    "vllm:inter_token_latency_seconds_sum": "tpot_sum",
     # 请求排队 / 推理阶段耗时（不含排队）
     "vllm:request_queue_time_seconds_sum": "queue_sum",
     "vllm:request_inference_time_seconds_sum": "infer_sum",
+    # 新版 vLLM / spark-engine 把推理阶段拆成 prefill + decode 两个直方图
+    "vllm:request_prefill_time_seconds_sum": "prefill_time_sum",
+    "vllm:request_decode_time_seconds_sum": "decode_time_sum",
     # 每请求输入 / 生成 token 数（平均请求体量）
     "vllm:request_prompt_tokens_sum": "req_prompt_sum",
     "vllm:request_generation_tokens_sum": "req_gen_sum",
@@ -80,8 +90,11 @@ _HISTOGRAM_COUNT = {
     "vllm:time_to_first_token_seconds_count": "ttft_count",
     "vllm:e2e_request_latency_seconds_count": "e2e_count",
     "vllm:time_per_output_token_seconds_count": "tpot_count",
+    "vllm:inter_token_latency_seconds_count": "tpot_count",
     "vllm:request_queue_time_seconds_count": "queue_count",
     "vllm:request_inference_time_seconds_count": "infer_count",
+    "vllm:request_prefill_time_seconds_count": "prefill_time_count",
+    "vllm:request_decode_time_seconds_count": "decode_time_count",
     "vllm:request_prompt_tokens_count": "req_prompt_count",
     "vllm:request_generation_tokens_count": "req_gen_count",
     # ---- SGLang ----
@@ -113,7 +126,7 @@ _LINE_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)\{?[^}]*\}?\s+([0-9.eE+-]+)$"
 _COUNTER_KEYS = {
     "prompt_tokens_total", "generation_tokens_total", "success_total",
     "preemptions_total", "aborted_total", "prefix_queries_total",
-    "prefix_hits_total",
+    "prefix_hits_total", "glm53_requests_total",
 }
 
 
@@ -148,16 +161,56 @@ def parse_metrics(text: str) -> dict:
         # 异常会冒到 fetch_status 之外，把「服务在线」误报成不可达。
         if out.get(count_key) and out.get(sum_key) is not None:
             out[avg_key] = round(out[sum_key] / out[count_key], 4)
-    # Prefix 缓存命中率（%）：hits / queries，来自两个单调计数器
-    if out.get("prefix_queries_total"):
+
+    # 新版 vLLM / spark-engine 的「推理均值」：推理耗时拆成 prefill + decode 两个
+    # 直方图（没有再发 request_inference_time_seconds）。每个完成请求在两个直方图
+    # 各计一次，因此总耗时 = 两者 sum 之和、请求数取两者 count 的最大值。
+    if (out.get("infer_avg") is None
+            and out.get("prefill_time_sum") is not None
+            and out.get("decode_time_sum") is not None):
+        p_cnt = out.get("prefill_time_count") or 0
+        d_cnt = out.get("decode_time_count") or 0
+        total_cnt = max(p_cnt, d_cnt)
+        if total_cnt:
+            total = out["prefill_time_sum"] + out["decode_time_sum"]
+            out["infer_sum"] = total
+            out["infer_count"] = total_cnt
+            out["infer_avg"] = round(total / total_cnt, 4)
+
+    # 缓存占用口径统一成百分比：vLLM / spark-engine 的 kv_cache_usage_perc 是
+    # 0~1 比率（1.0=100%），旧版/测试样本里有直接给百分数（>1）的写法。
+    # 不做换算会把 0.42 显示成「0.42 %」（实际 42%）——非 SGLang 引擎下
+    # 「各项监测参数显示错误」的来源之一。>1 视为已是百分数，原样保留。
+    # 注：gpu_cache_pct 保持 parse_metrics 的原始值契约（逗号测试锁死 0.42），
+    # 前端展示占用百分比时同样做 0~1 → % 换算（fmtCachePct）。
+    val = out.get("kv_cache_pct")
+    if val is not None and 0.0 <= val <= 1.0:
+        out["kv_cache_pct"] = round(val * 100, 1)
+    # 没有 kv_cache_usage_perc 时，可由 spark-engine 的 KV token 计数估算占用
+    if (out.get("kv_cache_pct") is None
+            and out.get("kv_budget_tokens")
+            and out.get("kv_active_tokens") is not None):
+        out["kv_cache_pct"] = round(
+            out["kv_active_tokens"] / out["kv_budget_tokens"] * 100, 1)
+
+    # Prefix 缓存命中率（%）：hits / queries，来自两个单调计数器。
+    # queries=0（服务刚启动/还没有前缀查询）时命中率记 0.0%，而不是留空：
+    # spark-engine 启动后就已暴露这两个计数，面板显示 - 会让人误以为没取到。
+    if out.get("prefix_queries_total") is not None:
+        q = out["prefix_queries_total"]
         out["prefix_hit_rate"] = round(
-            out.get("prefix_hits_total", 0.0) / out["prefix_queries_total"] * 100, 1)
+            out.get("prefix_hits_total", 0.0) / q * 100, 1) if q else 0.0
     elif out.get("cache_hit_rate") is not None:
         # SGLang 直接给出 0~1 的 cache_hit_rate，换算成与 vLLM 一致的百分比口径
         out["prefix_hit_rate"] = round(out["cache_hit_rate"] * 100, 1)
-    # KV 缓存占用：SGLang 用 token_usage（0~1）表达，换算成 vLLM 的百分比口径
+    # KV 缓存占用：SGLang 用 token_usage（0~1）表达，换算成与 vLLM 一致的百分比口径
     if out.get("kv_cache_pct") is None and out.get("token_usage") is not None:
         out["kv_cache_pct"] = round(out["token_usage"] * 100, 1)
+    # 完成请求：spark-engine 只发 glm53_requests_total 时回退到它；
+    # 两者同时存在时以 vllm:request_success_total（带 finished_reason 拆分）为准，
+    # 不能相加——那是同一批完成请求的两套计数。
+    if out.get("success_total") is None and out.get("glm53_requests_total") is not None:
+        out["success_total"] = out["glm53_requests_total"]
     return out
 
 

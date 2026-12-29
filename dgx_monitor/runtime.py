@@ -76,6 +76,9 @@ class Runtime:
         return {
             "devices": devices,
             "vllm": {"reachable": False, "error": "尚未采集"},
+            # 当前运行的推理服务身份（由 /api/vllm/services 的发现结果写入）：
+            # 面板标题要显示「正在运行的 LLM 服务名」，而不是写死某个引擎名。
+            "service": {"unit": "", "name": "", "label": "", "model": ""},
             # 报警快照由 _tick 末尾写入；初值给空集合，保证首屏 /api/overview
             # 结构稳定（前端不必做 undefined 判断）。
             "alerts": {"active": [], "resolved": [],

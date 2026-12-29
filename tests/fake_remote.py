@@ -229,6 +229,10 @@ class FakeRemote:
                 extra = "".join(f"{u} enabled enabled\n" for u in self.extra_units
                                 if u.startswith("dsv41"))
                 return SSHResult(0, extra, "")
+            if "'spark-engine*'" in cmd:
+                extra = "".join(f"{u} enabled enabled\n" for u in self.extra_units
+                                if u.startswith("spark-engine"))
+                return SSHResult(0, extra, "")
             names = [c for c in cmd.split() if c.endswith(".service")]
             src = UNIT_TABLE + "".join(f"{u} disabled enabled\n" for u in self.extra_units)
             rows = [ln for ln in src.splitlines()

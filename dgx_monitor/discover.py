@@ -38,8 +38,9 @@ from . import engine as engine_mod
 from . import ssh
 
 # systemd unit 名称过滤通配（可配置：vllm.unit_pattern），支持逗号分隔多个。
-# 必须覆盖 dsv41* —— 实际跑 DSV4.1 的 unit 叫 dsv41.service，不叫 dspark-*。
-DEFAULT_UNIT_PATTERN = "dspark-*,dsv41*"
+# 必须覆盖 dsv41* —— 实际跑 DSV4.1 的 unit 叫 dsv41.service，不叫 dspark-*；
+# 也必须覆盖 spark-engine* —— 自研 spark-engine 的 unit 叫 spark-engine.service。
+DEFAULT_UNIT_PATTERN = "dspark-*,dsv41*,spark-engine*"
 
 # ---- 启动链文本挖掘标记 ----
 # 模型 id：优先 --served-model-name（vllm serve 参数），其次 env 写法。
@@ -343,8 +344,12 @@ def _unit_catalog_one(head: dict, ssh_cfg: dict, unit: str,
     if ov_container:
         meta["container"] = ov_container
 
-    # 引擎嗅探：启动链原文（含镜像名）+ unit 描述文本
-    engine_id = engine_mod.normalized_engine_id(launch_text + " " + info["desc"] + " " + unit)
+    # 引擎嗅探：优先看启动链原文（含镜像名/可执行路径）与 unit 名；描述文本只在
+    # 前两者都判不出时兜底——描述常写「independent from SGLang」这类否定句，
+    # 不能因为出现 SGLang 字样就把自研 spark-engine 错判成 SGLang。
+    engine_id = engine_mod.normalized_engine_id(launch_text + " " + unit)
+    if engine_id == engine_mod.DEFAULT_ENGINE_ID:
+        engine_id = engine_mod.normalized_engine_id(info["desc"] or "")
     # 用户级控制脚本：ExecStart 同目录下的 svc.sh（存在则可脚本直控，免 sudo）
     script_dir = ""
     script_name = ""
@@ -398,12 +403,19 @@ def _config_overrides(cfg: dict) -> tuple[dict, dict]:
 def split_patterns(pattern: str) -> list[str]:
     """把 unit_pattern 拆成多个通配（逗号分隔），空值回退默认。
 
-    实际环境里 unit 命名不统一（dspark-* 是老服务、dsv41* 是当前 DSV4.1 服务），
-    单一 pattern 会漏掉真正在跑的那个。
+    实际环境里 unit 命名不统一（dspark-* 是老服务、dsv41* 是 SGLang 服务、
+    spark-engine* 是自研引擎服务），单一 pattern 会漏掉真正在跑的那个。
+    旧版默认值 `dspark-*,dsv41*` 已写进用户 config.json：升级后自动按新默认
+    补上 spark-engine*（否则老配置永远发现不到正在运行的 spark-engine.service）；
+    用户自定义的其它窄通配保持原样，不擅自扩宽。
     """
     parts = [p.strip() for p in (pattern or "").split(",")]
     parts = [p for p in parts if p]
-    return parts or [p.strip() for p in DEFAULT_UNIT_PATTERN.split(",")]
+    if not parts:
+        return [p.strip() for p in DEFAULT_UNIT_PATTERN.split(",")]
+    if set(parts) == {"dspark-*", "dsv41*"}:
+        return [p.strip() for p in DEFAULT_UNIT_PATTERN.split(",")]
+    return parts
 
 
 def discover_units(head: dict, ssh_cfg: dict, pattern: str) -> list[str]:
@@ -497,8 +509,9 @@ def build_catalog(head: dict, ssh_cfg: dict, cfg: dict) -> dict:
     overrides, legacy = _config_overrides(cfg)
     out: dict = {
         "detected": False, "error": "", "units": [], "models": [],
-        "active_unit": "", "api_models": [], "api_model": "", "ts": time.time(),
-        # 目录级引擎：优先 active unit 的引擎，其次任意已识别 unit（见 _catalog_engine）
+        "active_unit": "", "service_name": "", "active_service": {},
+        "api_models": [], "api_model": "", "ts": time.time(),
+        # 目录级引擎：只看**正在运行**的可切换 unit，见 _catalog_engine
         "engine": dict(engine_mod.engine_spec(engine_mod.DEFAULT_ENGINE_ID)),
         "patterns": split_patterns(pattern),
     }
@@ -514,8 +527,7 @@ def build_catalog(head: dict, ssh_cfg: dict, cfg: dict) -> dict:
         table = _config_fallback(cfg)
         out["units"] = table
         out["models"] = _dedupe_models(table)
-        out["active_unit"] = next((u["unit"] for u in table
-                                   if u.get("active") == "active"), "")
+        _set_active_service(out, None)
         out["engine"] = _catalog_engine(table, None, cfg)
         return out
 
@@ -537,8 +549,11 @@ def build_catalog(head: dict, ssh_cfg: dict, cfg: dict) -> dict:
         except Exception:  # noqa: BLE001 - enabled 只是展示位，失败不中断
             pass
 
-        # 运行中的真实模型档案：active unit 有则 /v1/models（LAN 优先，SSH 兜底）
-        active_unit = next((u for u in table if u["active"] == "active"), None)
+        # 运行中的真实模型档案：active unit 有则 /v1/models（LAN 优先，SSH 兜底）。
+        # 看护/监控类 auxiliary unit 即使 active 也不承载模型，不能拿来当
+        # 「当前运行的推理服务」（否则 active_unit/service_name 会指向看门狗）。
+        active_unit = next((u for u in table
+                            if u["active"] == "active" and not u.get("auxiliary")), None)
         api_models: list[dict] = []
         if active_unit is not None:
             try:
@@ -557,7 +572,7 @@ def build_catalog(head: dict, ssh_cfg: dict, cfg: dict) -> dict:
             active_unit["model"] = api_models[0].get("id", active_unit["model"])
             active_unit["max_model_len"] = str(api_models[0].get("max_model_len", "")
                                                or active_unit["max_model_len"])
-        out["active_unit"] = active_unit["unit"] if active_unit else ""
+        _set_active_service(out, active_unit)
         out["detected"] = True
         out["units"] = table
         out["models"] = _dedupe_models(table)
@@ -568,23 +583,52 @@ def build_catalog(head: dict, ssh_cfg: dict, cfg: dict) -> dict:
         table = _config_fallback(cfg)
         out["units"] = table
         out["models"] = _dedupe_models(table)
-        out["active_unit"] = next((u["unit"] for u in table
-                                   if u.get("active") == "active"), "")
+        _set_active_service(out, None)
         out["engine"] = _catalog_engine(table, None, cfg)
         return out
 
 
+def _set_active_service(out: dict, active_unit: dict | None) -> None:
+    """把当前运行的推理服务信息写进目录（active_unit / service_name / active_service）。
+
+    service_name 取 systemd unit 名去掉 .service 后缀（如 spark-engine.service →
+    spark-engine、dsv41.service → dsv41），是面板标题要显示的「正在运行的服务名」；
+    label 保留发现到的完整描述/配置覆盖名，供提示信息使用。
+    """
+    if not active_unit:
+        out["active_unit"] = ""
+        out["service_name"] = ""
+        out["active_service"] = {}
+        return
+    unit = (active_unit.get("unit") or "").strip()
+    name = unit[:-len(".service")] if unit.endswith(".service") else unit
+    out["active_unit"] = unit
+    out["service_name"] = name
+    out["active_service"] = {
+        "unit": unit,
+        "name": name,
+        "label": active_unit.get("label") or name,
+        "model": active_unit.get("model") or "",
+    }
+
+
 def _catalog_engine(table: list[dict], active_unit: dict | None, cfg: dict) -> dict:
-    """目录级引擎：active unit 优先，其次任一已识别 unit，最后落配置静态判定。"""
-    if active_unit and active_unit.get("engine") not in ("", engine_mod.DEFAULT_ENGINE_ID):
-        spec = dict(engine_mod.engine_spec(active_unit["engine"]))
-        spec["evidence"] = f"active unit {active_unit.get('unit', '')} 启动链"
-        return spec
-    for u in table or []:
-        if u.get("engine") not in ("", engine_mod.DEFAULT_ENGINE_ID):
-            spec = dict(engine_mod.engine_spec(u["engine"]))
-            spec["evidence"] = f"unit {u.get('unit', '')} 启动链"
+    """目录级引擎：只认当前 active 的推理服务，不再拿 inactive unit 兜底。
+
+    历史 bug：服务已经切到非 SGLang 的 spark-engine，但旧 SGLang 的 dsv41.service
+    （inactive）或 dsv41-watchdog 仍在 unit 表里，旧逻辑「active 没有就取第一个
+    已识别 unit」于是把整个目录标成 SGLang；前端再拿它覆盖实时引擎，卡片标题/
+    指标名/tooltip 全按 SGLang 口径显示，看起来所有监测参数都错了。
+    没有运行中的推理服务时返回中性 unknown，不猜测。
+    """
+    if active_unit:
+        eid = active_unit.get("engine")
+        if eid and eid != engine_mod.DEFAULT_ENGINE_ID:
+            spec = dict(engine_mod.engine_spec(eid))
+            spec["evidence"] = f"active unit {active_unit.get('unit', '')} 启动链"
             return spec
+    # active unit 未识别或没有运行中服务：尊重 config 的强制指定/静态线索，
+    # 但绝不从其它 inactive unit 的名字猜当前引擎。
     return engine_mod.detect_engine("", cfg)
 
 

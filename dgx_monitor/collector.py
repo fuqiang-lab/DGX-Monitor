@@ -152,7 +152,7 @@ def _unit_grep_regex(vllm_cfg: dict | None) -> str:
     # 去重且保持顺序
     seen: set[str] = set()
     uniq = [a for a in alts if not (a in seen or seen.add(a))]
-    return "|".join(uniq) or r"dspark-.*|dsv41.*"
+    return "|".join(uniq) or r"dspark-.*|dsv41.*|spark-engine.*"
 
 
 def build_probe(role: str, vllm_cfg: dict | None = None) -> str:
@@ -162,7 +162,7 @@ def build_probe(role: str, vllm_cfg: dict | None = None) -> str:
     （本机不存在该 unit），用 roll-managed + VLLM_ROLE 标记占位，避免误报
     inactive（与 sparkDash 的 worker 语义一致）。
 
-    `vllm_cfg` 决定「查哪个 unit」：从 unit_pattern（默认 `dspark-*,dsv41*`）
+    `vllm_cfg` 决定「查哪个 unit」：从 unit_pattern（默认 `dspark-*,dsv41*,spark-engine*`）
     与 vllm.service 派生，**不再写死 dspark-vllm.service**。多个 unit 中只要
     有一个 active 就算服务在跑（切换窗口内可能短暂并存）。
     """

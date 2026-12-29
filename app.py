@@ -1278,7 +1278,17 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         with _lock:
             snapshot = json.loads(json.dumps(rt.state))
             task_list = rt.tasks.list()
-        return jsonify({"devices": snapshot["devices"], "vllm": snapshot["vllm"],
+        service = snapshot.get("service") or {"unit": "", "name": "", "label": "", "model": ""}
+        vllm_view = snapshot["vllm"]
+        if isinstance(vllm_view, dict):
+            # 把「正在运行的 LLM 服务名」附到 vllm 快照里：前端卡片标题直接显示
+            # 服务名（如 spark-engine），引擎类型只在徽标/tooltip 里出现。
+            vllm_view = dict(vllm_view)
+            vllm_view["service_name"] = service.get("name", "")
+            vllm_view["service_unit"] = service.get("unit", "")
+            vllm_view["service_label"] = service.get("label", "")
+        return jsonify({"devices": snapshot["devices"], "vllm": vllm_view,
+                        "service": service,
                         "tasks": task_list, "started": snapshot["started"],
                         "alerts": snapshot.get("alerts") or {
                             "active": [], "resolved": [],
@@ -1613,13 +1623,23 @@ def create_app(config_path: str | None = None, start_loop: bool = True) -> Flask
         """返回自动发现的 vLLM 服务目录（head 机 systemd unit + 启动链模型挖掘）。
 
         body: {units:[unit 粒度], models:[按模型去重的切换列表], active_unit,
+        service_name:[正在运行的服务名], active_service:{unit,name,label,model},
         api_models:[运行中实时模型档案]}。实时 SSH 查询（只读，不影响服务）。
         head 不可达时回退 config 服务表并标注 detected=False。
         """
         rt = get_runtime()
         if rt is None:
             return jsonify({"error": "服务未就绪"}), 503
-        return jsonify(vllm_status(rt.cfg, rt.devices_cfg, rt.ssh_cfg))
+        result = vllm_status(rt.cfg, rt.devices_cfg, rt.ssh_cfg)
+        # 记住当前运行的服务身份，供 /api/overview 把服务名透给仪表盘标题。
+        svc = result.get("active_service") or {
+            "unit": result.get("active_unit", "") or "",
+            "name": result.get("service_name", "") or "",
+            "label": "", "model": ""}
+        with _lock:
+            if get_runtime() is rt and isinstance(rt.state, dict):
+                rt.state["service"] = dict(svc)
+        return jsonify(result)
 
     @app.post("/api/vllm/switch")
     def api_vllm_switch():

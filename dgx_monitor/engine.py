@@ -1,11 +1,13 @@
-"""推理引擎抽象：识别当前 head 机实际运行的是 vLLM 还是 SGLang，并给出统一展示名。
+"""推理引擎抽象：识别当前 head 机实际运行的是哪种 LLM 引擎，并给出统一展示名。
 
 为什么需要它
 ------------
 面板最初是为 vLLM 写的，所有文案（卡片标题「🧠 vLLM 服务」、控制面板标题、
 指标 tooltip 里的 `vllm:xxx` 指标名）都把引擎写死了。但集群实际跑的可能是
-SGLang（如本项目 DSV4.1 用的是 `lmsysorg/sglang:dev-dsv41`）——引擎一换，
-面板显示的名字就是错的，指标也解析不出来（两家 Prometheus 指标前缀不同）。
+SGLang（如本项目 DSV4.1 用的是 `lmsysorg/sglang:dev-dsv41`），也可能是
+自研的 spark-engine（`spark-engine.service`，只暴露 vLLM 兼容的子集指标，
+并带 `glm53_*` 自有指标）——引擎一换，面板显示的名字就是错的，指标也解析
+不出来（各家 Prometheus 指标前缀不同）。
 
 本模块是「当前引擎」的唯一判定入口，对外只暴露：
     ENGINE_SPECS          # 各引擎的展示名/指标前缀/schema
@@ -14,17 +16,20 @@ SGLang（如本项目 DSV4.1 用的是 `lmsysorg/sglang:dev-dsv41`）——引�
     normalized_engine_id(text)   # 从任意文本（镜像名/命令行）里嗅探引擎
 
 判定优先级（先实时、后静态，静态用于服务未启动时的兜底）：
-    1. /metrics 指标前缀统计（sglang: vs vllm:）——服务在跑时最可靠
+    1. /metrics 指标前缀统计（sglang: vs vllm:；含 glm53_/spark-engine 自有
+       标记时优先判为 spark-engine）——服务在跑时最可靠
     2. /get_server_info 200 且含 SGLang 特征字段
     3. /version 200 → vLLM（SGLang 无此端点）
     4. systemd unit 启动链 / 容器镜像名文本嗅探（服务没起来也能判定）
 
 config.json 的 `vllm` 段与本模块的 `vllm` 引擎 id 保持同名，避免改配置结构；
-配置里可用 `vllm.engine` 手工指定（"vllm" / "sglang" / "auto"，默认 auto）。
+配置里可用 `vllm.engine` 手工指定（"vllm" / "sglang" / "spark-engine" / "auto"，
+默认 auto）。
 """
 from __future__ import annotations
 
 import json
+import re
 
 # 引擎规格表（展示名唯一来源；前端不再硬编码引擎名）
 ENGINE_SPECS = {
@@ -44,6 +49,16 @@ ENGINE_SPECS = {
         "metric_prefix": "sglang:",
         "version_endpoint": "/get_server_info",
     },
+    # 自研 spark-engine：HTTP 端只输出 vLLM 兼容的子集指标（部分版本还带
+    # glm53_* 自有指标），没有 /version、/get_server_info，不能当 vLLM/SGLang。
+    "spark-engine": {
+        "id": "spark-engine",
+        "label": "spark-engine",
+        "title": "spark-engine 服务",
+        "control_title": "spark-engine 服务控制",
+        "metric_prefix": "vllm:",
+        "version_endpoint": "",
+    },
     "unknown": {
         "id": "unknown",
         "label": "推理服务",
@@ -56,8 +71,12 @@ ENGINE_SPECS = {
 
 DEFAULT_ENGINE_ID = "unknown"
 
-# 文本嗅探关键词（容器镜像名 / 启动命令行 / unit 片段都可能出现）
+# 文本嗅探关键词（容器镜像名 / 启动命令行 / unit 片段都可能出现）。
+# **顺序即优先级**：spark-engine 的 unit 描述里会出现「independent from SGLang」
+# 这类否定句，必须先按更具体的 spark-engine / glm53 标记命中，不能看到
+# "SGLang" 三个字就判成 SGLang（这正是非 SGLang 服务被错标成 SGLang 的成因）。
 _TEXT_HINTS = {
+    "spark-engine": ("spark-engine", "spark_engine", "sparkctl", "glm53"),
     "sglang": ("sglang", "sgl-", "lmsysorg/sglang"),
     "vllm": ("vllm", "vllm-", "vllm.entrypoints"),
 }
@@ -69,10 +88,17 @@ def engine_spec(engine_id: str | None) -> dict:
                             ENGINE_SPECS[DEFAULT_ENGINE_ID])
 
 
+# 否定句里的引擎名不是「正在用这个引擎」的证据（如 unit 描述
+# 「spark-engine ... (independent from SGLang)」）。嗅探前先把这类片段去掉。
+_NEGATED_ENGINE_RE = re.compile(
+    r"(?i)(?:\b(?:independent\s+(?:from|of)|not|no|non)[\s_-]*"
+    r"|(?:非|不是|独立于|不依赖|不依赖)\s*)(?:sglang|vllm)")
+
+
 def normalized_engine_id(text: str) -> str:
     """从任意自由文本（镜像名/命令行/启动链）嗅探引擎 id，嗅探不到返回 unknown。"""
-    low = (text or "").lower()
-    if not low:
+    low = _NEGATED_ENGINE_RE.sub(" ", text or "").lower()
+    if not low.strip():
         return DEFAULT_ENGINE_ID
     for eid, hints in _TEXT_HINTS.items():
         for h in hints:
@@ -82,7 +108,13 @@ def normalized_engine_id(text: str) -> str:
 
 
 def engine_from_metrics_text(text: str) -> str:
-    """按 /metrics 指标前缀投票判定引擎（服务在跑时最可靠的判据）。"""
+    """按 /metrics 指标前缀投票判定引擎（服务在跑时最可靠的判据）。
+
+    spark-engine 暴露的是 vllm: 兼容子集 + glm53_* 自有指标：只要看到
+    glm53_ / spark_engine 标记就判为 spark-engine，不能因为 vllm: 前缀把它
+    当成 vLLM（否则卡片标题、tooltip 全按 vLLM 口径显示，而它并没有
+    generation_tokens_total 等指标，参数看起来全是错的）。
+    """
     if not text:
         return DEFAULT_ENGINE_ID
     sgl = vll = 0
@@ -90,6 +122,9 @@ def engine_from_metrics_text(text: str) -> str:
         line = line.strip()
         if not line or line.startswith("#"):
             continue
+        name = line.split("{", 1)[0].split(" ", 1)[0].strip().lower()
+        if name.startswith("glm53_") or name.startswith("spark_engine"):
+            return "spark-engine"
         if line.startswith("sglang:"):
             sgl += 1
         elif line.startswith("vllm:"):
@@ -109,9 +144,11 @@ def engine_from_server_info(data) -> str:
     """
     if not isinstance(data, dict):
         return DEFAULT_ENGINE_ID
+    blob = json.dumps(data, ensure_ascii=False).lower()
+    if "spark-engine" in blob or "spark_engine" in blob or "glm53" in blob:
+        return "spark-engine"
     sglang_markers = ("model_path", "tokenizer_path", "max_prefill_tokens",
                       "max_total_num_tokens", "version")
-    blob = json.dumps(data, ensure_ascii=False).lower()
     if "sglang" in blob:
         return "sglang"
     # SGLang 的 /get_server_info 一定带 model_path；vLLM 的则带 model_config 等

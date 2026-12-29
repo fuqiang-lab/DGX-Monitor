@@ -57,6 +57,14 @@ function fmtSec(v) {
   if (v >= 1) return v.toFixed(3) + " s";
   return v.toFixed(4) + " s";
 }
+/* 缓存占用显示为百分比：vLLM 系（含 spark-engine）的 *_usage_perc 原始值是
+   0~1 比率（0.42 表示 42%），后端未换算的字段（如 gpu_cache_pct）与
+   vllm 语义在这里兜底；>1 视为已是百分数原样显示。 */
+function fmtCachePct(v) {
+  if (v == null || isNaN(v)) return "-";
+  const n = Number(v);
+  return fmtCount(n >= 0 && n <= 1 ? n * 100 : n) + " %";
+}
 function fmtCtxLen(n) {
   if (n == null || isNaN(n)) return "-";
   const v = Number(n);
@@ -673,6 +681,26 @@ const ENGINE_FALLBACK = {
   id: "unknown", label: "推理服务", title: "推理服务", control_title: "推理服务控制",
 };
 let ENGINE = Object.assign({}, ENGINE_FALLBACK);
+/* 当前正在运行的 LLM 服务名（systemd unit 去掉 .service，如 spark-engine /
+   dsv41）。由后端 /api/vllm/services 的 active_service 发现并经 /api/overview
+   的 vllm.service_name 透出；卡片标题显示它，而不是写死「SGLang 服务」或只
+   按引擎类型命名——同一引擎也可能对应不同服务。 */
+let ACTIVE_SERVICE_NAME = "";
+
+function applyServiceName(name, unit) {
+  ACTIVE_SERVICE_NAME = String(name || "").trim();
+  const titleEl = $("svc-engine-title");
+  const ctrlEl = $("svc-control-title");
+  const suffix = ACTIVE_SERVICE_NAME
+    ? (ACTIVE_SERVICE_NAME.endsWith("服务") ? ACTIVE_SERVICE_NAME : ACTIVE_SERVICE_NAME + " 服务")
+    : "";
+  if (titleEl) {
+    titleEl.textContent = suffix || ENGINE.title;
+    titleEl.title = ACTIVE_SERVICE_NAME
+      ? "正在运行的服务：" + (unit ? unit : ACTIVE_SERVICE_NAME) : "";
+  }
+  if (ctrlEl) ctrlEl.textContent = suffix ? suffix + "控制" : ENGINE.control_title;
+}
 
 /* 指标名与口径说明随引擎切换：SGLang 的指标前缀是 sglang:，且 KV 占用、
  * 缓存命中率的表达方式与 vLLM 不同，不能把 vLLM 的指标名显示给 SGLang。 */
@@ -711,8 +739,8 @@ function applyEngine(spec) {
   if (!spec || !spec.id) return;
   ENGINE = Object.assign({}, ENGINE_FALLBACK, spec);
   const set = (id, txt) => { const n = $(id); if (n) n.textContent = txt; };
-  set("svc-engine-title", ENGINE.title);
-  set("svc-control-title", ENGINE.control_title);
+  // 标题优先显示「正在运行的服务名」；没有发现到运行服务时才退回引擎通用名
+  applyServiceName(ACTIVE_SERVICE_NAME);
   const tag = $("svc-engine-tag");
   if (tag) {
     tag.textContent = ENGINE.id === "unknown" ? "引擎未知" : ENGINE.label;
@@ -891,8 +919,10 @@ function bindSvcModelCopy() {
 }
 
 function renderVllm(v) {
-  // 引擎（vLLM / SGLang）由后端探测：先按它刷新全站称谓，再渲染指标
+  // 引擎/服务身份都由后端探测：先刷新称谓，再渲染指标。
+  // 标题显示的是「正在运行的 LLM 服务名」（v.service_name），不是引擎品牌名。
   applyEngine(v && v.engine);
+  applyServiceName(v && v.service_name, v && v.service_unit);
   const badgeEl = $("vllm-badge");
   badgeEl.className = "chip " + (v.reachable ? "is-ok" : "is-danger");
   badgeEl.textContent = v.reachable ? "● 运行中" : "○ 不可用";
@@ -943,8 +973,8 @@ function renderVllm(v) {
   $("vllm-genthr").textContent =
     (m.gen_throughput != null && !isNaN(m.gen_throughput)) ? fmtCount(m.gen_throughput) + " tok/s" : "-";
   renderRate("vllm-prefill", v.prefill_rate, v.prefill_rate_hold);
-  $("vllm-kvcache").textContent = m.kv_cache_pct != null ? fmtCount(m.kv_cache_pct) + " %" : "-";
-  $("vllm-gpucache").textContent = m.gpu_cache_pct != null ? fmtCount(m.gpu_cache_pct) + " %" : "-";
+  $("vllm-kvcache").textContent = m.kv_cache_pct != null ? fmtCachePct(m.kv_cache_pct) : "-";
+  $("vllm-gpucache").textContent = m.gpu_cache_pct != null ? fmtCachePct(m.gpu_cache_pct) : "-";
   $("vllm-prefixh").textContent = m.prefix_hit_rate != null ? fmtCount(m.prefix_hit_rate) + " %" : "-";
   $("vllm-ttft").textContent = fmtSec(m.ttft_avg);
   $("vllm-tpot").textContent = fmtSec(m.tpot_avg);
@@ -1438,8 +1468,14 @@ function renderVllmSwitch(data) {
   const wrap = $("vllm-svc-switch");
   const statusEl = $("vllm-switch-status");
   wrap.textContent = "";
-  // 控制面板的引擎称谓与「控制是否可用」都来自服务目录的探测结果
-  applyEngine(data && data.engine);
+  // 控制面板消费服务目录的「当前运行服务名」。目录级 engine 只在实时探测还
+  // 判不出引擎（unknown）时兜底，绝不覆盖 /api/overview 的实时结论：目录里
+  // 还有 inactive 的历史服务，曾把运行中的 spark-engine 错标成 SGLang，
+  // 导致卡片标题与各项指标口径/tooltip 全按 SGLang 显示。
+  if (data && data.engine && data.engine.id && (!ENGINE || ENGINE.id === "unknown")) {
+    applyEngine(data.engine);
+  }
+  applyServiceName(data && data.service_name, data && data.active_unit);
   renderServiceControlMode(data);
   const models = ((data && data.models) || [])
     // 辅助 unit（监控/看护类，如 dsv41-watchdog）不承载模型，不能出现在切换卡上。

@@ -318,7 +318,9 @@ def _resolve_default_unit(cfg: dict, devices: list[dict], ssh_cfg: dict) -> dict
         head_cfg = _find_head(cfg, devices)
         if head_cfg:
             catalog = discover.build_catalog(head_cfg, ssh_cfg, cfg)
-            units = catalog.get("units") or []
+            # 只从承载模型的推理服务里选：看护/监控类 auxiliary unit 即使
+            # active/enabled 也不是可控制的推理服务。
+            units = _switchable_units(catalog)
             for u in units:
                 if u.get("active") == "active":
                     return u
@@ -460,7 +462,7 @@ def active_container_name(cfg: dict, devices: list[dict], ssh_cfg: dict) -> str:
         head_cfg = _find_head(cfg, devices)
         if head_cfg:
             catalog = discover.build_catalog(head_cfg, ssh_cfg, cfg)
-            for u in catalog.get("units") or []:
+            for u in _switchable_units(catalog):
                 if u.get("active") == "active" and u.get("container"):
                     return u["container"]
     except Exception:  # noqa: BLE001 - 探测失败回退配置

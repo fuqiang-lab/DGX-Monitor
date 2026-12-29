@@ -167,10 +167,10 @@
     });
   }
 
-  /* 按实际探测到的引擎（vLLM / SGLang）刷新设置页里的服务称谓 */
+  /* 设置页服务配置标题保持通用的「推理服务」，不随探测结果改成某个引擎名；只更新右侧引擎徽标。 */
   function applyEngineLabel(spec) {
     if (!spec || !spec.label) return;
-    document.querySelectorAll(".svc-name").forEach((n) => { n.textContent = spec.label; });
+    /* 通用标题不随引擎变化；这里不再改任何 .svc-name */
     const tag = document.getElementById("svc-engine-tag-st");
     if (tag) {
       tag.textContent = spec.label;
@@ -178,6 +178,8 @@
         + (spec.evidence ? "（依据：" + spec.evidence + "）" : "");
     }
   }
+
+  function engineLabelOf(id) { return id === "sglang" ? "SGLang" : id === "vllm" ? "vLLM" : id === "spark-engine" ? "spark-engine" : "推理服务"; }
 
   async function loadEngineLabel() {
     try {
@@ -202,10 +204,10 @@
       document.getElementById("vllm_api_key").placeholder =
         v._has_api_key ? "已设置，留空保持不变" : "";
       document.getElementById("vllm_head").value = v.head_device || "";
-      document.getElementById("vllm_unit_pattern").value = v.unit_pattern || "dspark-*,dsv41*";
+      document.getElementById("vllm_unit_pattern").value = v.unit_pattern || "dspark-*,dsv41*,spark-engine*";
       // 引擎可手工指定时回显提示（实际探测结果优先，见 applyEngineLabel）
       if (v.engine && v.engine !== "auto") {
-        applyEngineLabel({ id: v.engine, label: v.engine === "sglang" ? "SGLang" : v.engine });
+        applyEngineLabel({ id: v.engine, label: engineLabelOf(v.engine) });
       }
 
       document.getElementById("collect_interval").value = cfg.collect_interval || 5;
