@@ -343,9 +343,9 @@ def test_execution_failure_twice_returns_error_not_raise(monkeypatch):
 
 
 def test_auth_failure_is_not_retried(monkeypatch):
-    """认证失败重试必然同样失败，只应报错一次。"""
+    """认证失败重试必然同样失败，只应报错一次；失败的连接必须立即关闭。"""
     import paramiko
-    count = {"n": 0}
+    count = {"n": 0, "closed": 0}
 
     class _C(_FakeClient):
         def __init__(self):
@@ -355,10 +355,15 @@ def test_auth_failure_is_not_retried(monkeypatch):
             count["n"] += 1
             raise paramiko.AuthenticationException("bad password")
 
+        def close(self):
+            count["closed"] += 1
+
     monkeypatch.setattr(ssh.paramiko, "SSHClient", _C)
     r = ssh._exec_paramiko(_device(), "echo hi", 30, 8)
     assert not r.ok and r.returncode == -5
     assert count["n"] == 1, "认证失败不应重试"
+    assert count["closed"] == 1, "认证失败的连接必须关闭，否则每次重试都泄漏一条 TCP 连接"
+    assert ssh.pool_size() == 0
 
 
 def test_close_all_empties_pool(monkeypatch):

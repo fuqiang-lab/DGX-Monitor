@@ -134,8 +134,19 @@ def _connect(cfg: dict, connect_timeout: int) -> paramiko.SSHClient:
         if key_file and os.path.exists(os.path.expanduser(key_file)):
             kwargs["key_filename"] = os.path.expanduser(key_file)
         # 无 key_file 时让 paramiko 自动尝试 ~/.ssh 默认密钥
-    client.connect(host, port=int(cfg.get("port") or 22),
-                   username=user, look_for_keys=True, allow_agent=True, **kwargs)
+    try:
+        client.connect(host, port=int(cfg.get("port") or 22),
+                       username=user, look_for_keys=True, allow_agent=True, **kwargs)
+    except BaseException:
+        # 认证/握手失败时 paramiko 不会自动关闭 transport（SSHClient.connect
+        # 只在成功路径返回），失败对象又从未进入连接池，_drop() 找不到它。
+        # 不显式关闭就会留下 TCP 连接和线程：每轮采集重试都新增一条，最终
+        # 触发远端 sshd MaxStartups，失败密码还会持续累加 faillock 锁定。
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001 - 清理失败不能掩盖原始异常
+            pass
+        raise
     return client
 
 
